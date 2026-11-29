@@ -250,8 +250,9 @@ muvm (a microVM with 4K pages) → FEX-Emu → Wine → Spark. `run-spark.sh`,
 `install.sh` and the Bubblewrap container do not apply there. Use the
 `spark-arm` launcher in `launcher/` instead.
 
-This was set up once, on a MacBook Air M1 with Omarchy on Asahi Linux, with
-Spark 3.32.3.141489 and Wine 11.4. Treat it as experimental.
+Tested on a MacBook Air M1 (16 GB) with Omarchy on Asahi Linux: Spark
+3.32.3.141489, Wine 11.4, muvm 0.7.0 and FEX-Emu 2604. Treat it as
+experimental.
 
 ### Packages
 
@@ -361,7 +362,13 @@ settings to FEX and to Spark for experiments.
   muvm VM is running, for example one started for Steam.
 - Plan for about 6.5 GB of free host memory. Each Spark process takes 1.2 to
   1.5 GB under emulation.
-- If Spark ends after it was ready, the launcher does not start it again.
+- SparkCore, Spark's mail process, can still crash inside V8. Two sessions
+  of 6 and 10 minutes with an account syncing had no crash, but test builds
+  lost SparkCore after 46 seconds and after almost six hours. Spark then
+  quits, and the launcher does not start it again. Start it from the app
+  launcher.
+- `--stop` in the first seconds of a start, before the VM is up, does not
+  stop that start. Run it again once the window appears.
 - The notification watcher, tray closer, clipboard image bridge, window
   rescue, `bin/spark` and `update-spark.sh` are untested under muvm and are
   not started by `spark-arm`.

@@ -22,6 +22,10 @@ The application, Wine prefix, and account state stay in this directory.
 
 See [INSTALLATION.md](INSTALLATION.md) for dependencies, setup options, and troubleshooting.
 
+On ARM hosts (Apple silicon with Asahi Linux), Spark runs through muvm, FEX-Emu, and Wine with the `spark-arm` launcher instead.
+It needs about 6.5 GB of free memory, and a start takes one to two minutes.
+See [the ARM section](INSTALLATION.md#9-arm-hosts-apple-silicon-asahi-linux) for packages, setup, launch, and limits.
+
 ## What works
 
 Spark 3.32.3.141489 runs and loads SparkCore.

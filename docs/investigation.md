@@ -484,7 +484,7 @@ violation `0xc0000005` reading a heap address at `Spark Desktop.exe+0x2ddc057`.
 That address lies in the same region as the first dump's fault, and the stack
 again holds only `Spark Desktop.exe` frames.
 
-**With an account signed in, SparkCore died on every start (fixed).** After the first
+**With an account signed in, SparkCore died on every start (worked around).** After the first
 completed sign-in, the SparkCore process (Electron's `NodeService` utility
 process) ended 30 to 70 seconds after the ready line on seven starts out of
 seven. Three endings were seen: access violation `0xc0000005` at
@@ -518,6 +518,29 @@ stopped by hand. An earlier test of `--jitless` in SparkCore alone failed
 because the VM was still short of memory. The earlier access violations in
 V8 builtins were not seen again; whether memory pressure or the JIT caused
 them was not separated.
+
+On November 29 the shipped launcher kept Spark up with the account syncing
+(Google token refresh and IMAP folder checks in the log) for ten minutes, and
+in another session for six minutes and across a host suspend, with no
+SparkCore crash. That shows the workaround holds for normal sessions. It does
+not prove that long sessions are free of crashes: builds with the
+`--no-flush-bytecode` change below lost SparkCore twice, with access violation
+`0xc0000005` 46 seconds after ready and breakpoint `0x80000003` after almost
+six hours. The shipped build has not run that long.
+
+**Tried, not shipped (November 25 and 29).**
+
+| Change | Result |
+| --- | --- |
+| `--no-flush-bytecode` in SparkCore and the main process | With `--gc-interval=5000` added as a stress flag, one session on November 25 crashed in 25 s without it and ran 240 s with it. Repeated on November 29, the result reversed: the session with it crashed after 46 s, the one without it ran 200 s until it was stopped. Not shown to help. |
+| Fewer processes (`--in-process-gpu`, network and audio services in process) | Spark never reached `Application bootstrap is completed`. |
+| KSM page merging inside the VM (`PR_SET_MEMORY_MERGE` on the Wine processes) | KSM is built into the guest kernel but off. One session ran almost six hours; its memory saving was not measured. It needs a root pre-command and `unsafe` code in the launcher. |
+
+Each of Spark's seven processes holds about 270 MB of private memory that
+looks like its own copy of the 176 MB `Spark Desktop.exe` image. A likely
+cause, not confirmed, is the executable's 0x200 file alignment: Wine maps a
+section from the file only when its offset is page-aligned, and otherwise
+reads it into anonymous memory.
 
 **`--jitless` breaks the OAuth token request.** V8 has no WebAssembly without
 a JIT (`--wasm-jitless` is not in this build), and Node's `fetch` loads its
