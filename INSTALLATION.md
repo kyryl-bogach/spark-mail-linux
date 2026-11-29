@@ -309,15 +309,19 @@ schemes and `mailto`. Rerun it when the binary or the repository moves.
   The window appears one to two minutes after the start.
 - **Fixed switches:** `--disable-gpu`, because the GPU process crashes on
   most starts, and `--js-flags=--jitless`, because V8's JIT-compiled code
-  crashes Spark under FEX within minutes.
+  crashes Spark's main process and SparkCore under FEX within minutes.
 - **Prepare step:** `--js-flags` does not reach SparkCore, Spark's mail
   process, and `--jitless` removes WebAssembly, which Node's `fetch` needs
   for the token request after an OAuth sign-in. So the start script runs
   `spark-arm` beside Spark as a native helper. Before Spark starts SparkCore,
   the helper uses the inspector to add `--jitless` to SparkCore's start and to
   point the main process's `fetch` at Chromium's network stack (`net.fetch`).
+  It also removes `--js-flags` from the main process's command line, so the
+  windows Spark opens afterwards run with the JIT. In a benchmark run inside
+  Spark's window, JavaScript took half as long (median 86 ms against 172 ms).
   The outcome is in `tmp/prepare.result`; anything but `ok` is also written
-  to the launcher log. WebAssembly stays unavailable to the rest of Spark.
+  to the launcher log. WebAssembly stays unavailable in the main process and
+  SparkCore; windows have it.
 - **Memory:** the VM may use up to 9000 MiB (`--mem`, `SPARK_VM_MEM`). Spark
   holds about 6.2 GB once an account syncs. Under a lower limit the VM's
   kernel kills Spark's processes about a minute after each start.
@@ -326,6 +330,11 @@ schemes and `mailto`. Rerun it when the binary or the repository moves.
   `Application bootstrap is completed` in the log. A start that dies first, or
   is not ready after `--ready-timeout` seconds (default 300), is stopped and
   started again after 10 seconds, three starts at most.
+- **Restart after a SparkCore crash:** Spark quits when SparkCore ends. When
+  SparkCore ends before Spark began to quit, the launcher starts Spark again
+  after 10 seconds, at most three times an hour (`--restarts`,
+  `SPARK_RESTARTS`; `0` turns it off). A normal quit and `--stop` are not
+  restarted.
 - **Second launch and callbacks:** on x86_64 a second `Spark Desktop.exe`
   hands its arguments to the first and exits. Under FEX the first instance
   dies when that second process starts. So `spark-arm` starts Spark with
@@ -353,8 +362,8 @@ settings to FEX and to Spark for experiments.
 
 ### Limits on ARM
 
-- Rendering is in software and JavaScript runs in V8's interpreter, so Spark
-  is slower than on x86_64.
+- Rendering is in software, and the main process and SparkCore run
+  JavaScript in V8's interpreter, so Spark is slower than on x86_64.
 - Startup takes minutes when starts have to be retried, and the VM needs
   several GB of memory.
 - There is no Bubblewrap container. Wine sees the real home directory.
@@ -362,11 +371,10 @@ settings to FEX and to Spark for experiments.
   muvm VM is running, for example one started for Steam.
 - Plan for about 6.5 GB of free host memory. Each Spark process takes 1.2 to
   1.5 GB under emulation.
-- SparkCore, Spark's mail process, can still crash inside V8. Two sessions
-  of 6 and 10 minutes with an account syncing had no crash, but test builds
-  lost SparkCore after 46 seconds and after almost six hours. Spark then
-  quits, and the launcher does not start it again. Start it from the app
-  launcher.
+- SparkCore, Spark's mail process, still crashes inside V8, sometimes a
+  minute after the start and sometimes after hours. The launcher restarts
+  Spark, so a crash costs one to two minutes, and text being typed may be
+  lost.
 - `--stop` in the first seconds of a start, before the VM is up, does not
   stop that start. Run it again once the window appears.
 - The notification watcher, tray closer, clipboard image bridge, window

@@ -116,8 +116,9 @@ pub fn spark_args(layout: &Layout) -> Vec<String> {
     let mut args = vec![
         // GPU acceleration is unstable under emulation.
         "--disable-gpu".to_owned(),
-        // V8's JIT-compiled code crashes under FEX. SparkCore gets the same
-        // flag through `inspect::prepare`.
+        // V8's JIT-compiled code crashes the main process and SparkCore under
+        // FEX. `inspect::prepare` passes the flag on to SparkCore and keeps it
+        // from the windows, which run with the JIT.
         "--js-flags=--jitless".to_owned(),
         // The launcher reaches Spark through this port. See `inspect.rs`.
         format!("--inspect=127.0.0.1:{}", layout.inspect_port),
@@ -278,12 +279,40 @@ pub struct RunOutcome {
     pub timed_out: bool,
     /// Someone ran `--stop` during this run.
     pub stop_requested: bool,
+    /// SparkCore ended before Spark began to quit. See [`core_crashed`].
+    pub core_crashed: bool,
 }
 
 /// A start failed when the run ended before Spark became ready, unless a
 /// stop was requested. Once Spark is ready, any exit is the end of a session.
 pub fn start_failed(outcome: &RunOutcome) -> bool {
     !outcome.ready && !outcome.stop_requested
+}
+
+/// Line Spark logs when SparkCore, its mail process, has ended.
+pub const CORE_EXIT_MARKER: &str = "SparkCore process exited";
+
+/// Line Spark logs when it begins to quit.
+pub const QUIT_MARKER: &str = "Quitting application";
+
+/// True when the log shows SparkCore's last exit before Spark began to quit.
+/// That is a SparkCore crash, after which Spark force-quits. A normal quit
+/// logs [`QUIT_MARKER`] first and ends SparkCore afterwards.
+pub fn core_crashed(log: &str) -> bool {
+    match (log.rfind(CORE_EXIT_MARKER), log.find(QUIT_MARKER)) {
+        (Some(core), Some(quit)) => core < quit,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// Start Spark again after a session that ended in a SparkCore crash, unless
+/// a stop was requested or `recent` restarts already reached `max_per_hour`.
+pub fn should_restart(outcome: &RunOutcome, recent: usize, max_per_hour: u32) -> bool {
+    outcome.ready
+        && outcome.core_crashed
+        && !outcome.stop_requested
+        && recent < max_per_hour as usize
 }
 
 /// `attempt` counts from 1.
@@ -361,6 +390,7 @@ mod tests {
         failure_marker: true,
         timed_out: false,
         stop_requested: false,
+        core_crashed: false,
     };
 
     #[test]
@@ -512,6 +542,53 @@ mod tests {
             ..CRASHED
         };
         assert!(!should_retry(&POLICY, 1, &stopped));
+    }
+
+    #[test]
+    fn a_core_exit_before_the_quit_is_a_crash() {
+        // Order seen when SparkCore crashed: its exit, then the force quit.
+        assert!(core_crashed(
+            "x\nSparkCore process exited { code: 3221225477 }\n\
+             Application force quit initiated\nQuitting application\n"
+        ));
+        assert!(core_crashed("SparkCore process exited { code: 1 }\n"));
+        assert!(!core_crashed(
+            "Quitting application\nSparkCore process exited { code: 0 }\n"
+        ));
+        assert!(!core_crashed("Application bootstrap is completed\n"));
+        // An earlier SparkCore exit does not turn a later normal quit into a crash.
+        assert!(!core_crashed(
+            "SparkCore process exited { code: 1 }\nQuitting application\n\
+             SparkCore process exited { code: 0 }\n"
+        ));
+    }
+
+    #[test]
+    fn restarts_after_a_core_crash_within_the_hourly_limit() {
+        let crashed = RunOutcome {
+            ready: true,
+            core_crashed: true,
+            ..CRASHED
+        };
+        assert!(should_restart(&crashed, 0, 3));
+        assert!(should_restart(&crashed, 2, 3));
+        assert!(!should_restart(&crashed, 3, 3));
+        assert!(!should_restart(&crashed, 0, 0));
+        let stopped = RunOutcome {
+            stop_requested: true,
+            ..crashed
+        };
+        assert!(!should_restart(&stopped, 0, 3));
+        let quit = RunOutcome {
+            core_crashed: false,
+            ..crashed
+        };
+        assert!(!should_restart(&quit, 0, 3));
+        let never_ready = RunOutcome {
+            ready: false,
+            ..crashed
+        };
+        assert!(!should_restart(&never_ready, 0, 3));
     }
 
     #[test]

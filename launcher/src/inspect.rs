@@ -47,12 +47,19 @@ pub fn json_string(text: &str) -> String {
 
 /// Runs in Spark's main process before it starts SparkCore, its mail process.
 ///
-/// 1. `--js-flags=--jitless` reaches only the main process and the windows.
+/// 1. `--js-flags=--jitless` reaches only the main process and the windows
+///    opened before this step.
 ///    SparkCore is a separate Node process, and V8 flags reach it only through
 ///    `execArgv` when it is forked. With its JIT on, V8 aborts in it under FEX.
 /// 2. `--jitless` removes WebAssembly, which Node's own `fetch` needs for its
 ///    HTTP parser. The OAuth token request after sign-in then fails, so `fetch`
 ///    goes through Chromium's network stack instead.
+///
+/// 3. Windows get their JIT back. `--js-flags` is read once when a process
+///    starts V8, so removing the switch from the main process's command line
+///    keeps the main process jitless but stops Chromium from passing it to
+///    window (renderer) processes started afterwards. Typing and scrolling run
+///    there, and no crash so far came from a window process.
 ///
 /// It throws until Electron's `require` exists, and the caller tries again.
 /// It answers [`TOO_LATE`] when SparkCore was already running.
@@ -62,6 +69,7 @@ const PREPARE: &str = "(() => { \
      let late = false; \
      try { late = app.getAppMetrics().some((p) => p.serviceName === 'node.mojom.NodeService'); } catch (e) {} \
      if (typeof WebAssembly === 'undefined') globalThis.fetch = (input, init) => net.fetch(input, init); \
+     try { app.commandLine.removeSwitch('js-flags'); } catch (e) {} \
      const fork = utilityProcess.fork; \
      utilityProcess.fork = function (path, args, options) { \
        const execArgv = [...((options && options.execArgv) || []), '--jitless']; \
@@ -298,6 +306,8 @@ mod tests {
         assert!(PREPARE.contains("utilityProcess.fork = function"));
         assert!(PREPARE.contains("net.fetch(input, init)"));
         assert!(PREPARE.contains("typeof WebAssembly === 'undefined'"));
+        // A failure there must not skip the SparkCore hook below it.
+        assert!(PREPARE.contains("try { app.commandLine.removeSwitch('js-flags'); } catch (e) {}"));
         assert!(PREPARE.starts_with("(() => {") && PREPARE.ends_with("})()"));
     }
 

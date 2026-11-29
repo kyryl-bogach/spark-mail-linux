@@ -528,6 +528,39 @@ not prove that long sessions are free of crashes: builds with the
 `0xc0000005` 46 seconds after ready and breakpoint `0x80000003` after almost
 six hours. The shipped build has not run that long.
 
+**JIT back on in the windows (November 29, shipped).** None of the crash
+dumps came from a window (renderer) process, and typing, scrolling and
+drawing run there. V8 reads `--js-flags` once, when a process starts, and
+Chromium copies the switch from the main process's current command line to
+each new renderer. The prepare step removes it with
+`app.commandLine.removeSwitch('js-flags')`, so the main process stays jitless
+and windows opened afterwards get the JIT. A benchmark run through the
+inspector inside Spark's main window (a fixed loop, sort and JSON workload;
+building and laying out 2000 elements; 60 animation frames) confirmed it:
+`WebAssembly` is defined in the window and still undefined in the main
+process.
+
+| Build | Window JS, ms | Window JS ÷ main-process JS, same run |
+| --- | --- | --- |
+| Shipped, JIT off everywhere (3 runs) | 128, 172, 178 (median 172) | 0.8 to 1.1 |
+| JIT in windows (7 runs in 3 sessions) | 70 to 122 in quiet sessions (median 86); 223 and 300 just after a start | 0.4 to 0.7 |
+
+Layout time (20 to 250 ms) and frame time (17 ms median) did not change in
+a measurable way. Typing itself was not measured: synthetic keys could
+trigger Spark's shortcuts on real mail. One JIT session ran 17 minutes with
+the account syncing, and no window process crashed in any JIT session.
+
+**Restart after a SparkCore crash (November 29, shipped).** On the afternoon
+of November 29 SparkCore crashed 30 to 70 seconds after ready in four of six
+sessions, with access violation `0xc0000005` or Crashpad's
+`0xFFFF7003` (not connected, no dump). Morning sessions
+had run 6 to 25 minutes. No trigger was found. Spark logs
+`SparkCore process exited` and then force-quits; a normal quit logs
+`Quitting application` first (checked with `app.quit()`). The launcher now
+reads that order and starts Spark again. A SparkCore killed through the
+inspector, and a real crash 67 seconds after the restart, were both
+restarted, and a `--stop` sent during the 10-second pause was honoured.
+
 **Tried, not shipped (November 25 and 29).**
 
 | Change | Result |

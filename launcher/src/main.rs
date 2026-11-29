@@ -49,6 +49,11 @@ struct Cli {
     #[arg(long, env = "SPARK_START_ATTEMPTS", default_value_t = 3)]
     attempts: u32,
 
+    /// Restarts allowed per hour after SparkCore, Spark's mail process, crashes.
+    /// Spark quits when SparkCore ends; 0 leaves it closed.
+    #[arg(long, env = "SPARK_RESTARTS", default_value_t = 3)]
+    restarts: u32,
+
     /// Seconds a start may take to become ready before it is stopped and retried.
     #[arg(long, env = "SPARK_READY_TIMEOUT", default_value_t = 300)]
     ready_timeout: u64,
@@ -314,6 +319,8 @@ fn run_vm_once(
             .is_ok_and(|log| vm::has_failure_marker(&String::from_utf8_lossy(&log))),
         timed_out: stopped_at.is_some(),
         stop_requested: layout.stop_flag().exists(),
+        core_crashed: fs::read(layout.launch_log())
+            .is_ok_and(|log| vm::core_crashed(&String::from_utf8_lossy(&log))),
     })
 }
 
@@ -332,30 +339,49 @@ fn start(cli: &Cli, layout: &Layout, url: Option<&str>, log: &Log) -> Result<(),
     };
     let _ = fs::remove_file(layout.stop_flag());
     let mut pending_url = url;
-    for attempt in 1..=policy.max_attempts {
-        if layout.stop_flag().exists() {
-            log.line("stop requested: not starting again");
-            return Ok(());
+    let mut restarts: Vec<Instant> = Vec::new();
+    'session: loop {
+        for attempt in 1..=policy.max_attempts {
+            if layout.stop_flag().exists() {
+                log.line("stop requested: not starting again");
+                return Ok(());
+            }
+            log.line(&format!("starting Spark, attempt {attempt}"));
+            let started = Instant::now();
+            let outcome = run_vm_once(cli, layout, &policy, &mut pending_url, log)?;
+            log.line(&format!(
+                "Spark exited after {} s (ready: {}, clean exit: {}, crash marker: {}, hung: {})",
+                started.elapsed().as_secs(),
+                outcome.ready,
+                outcome.exit_ok,
+                outcome.failure_marker,
+                outcome.timed_out
+            ));
+            if !vm::start_failed(&outcome) {
+                restarts.retain(|at| at.elapsed() < Duration::from_secs(3600));
+                if vm::should_restart(&outcome, restarts.len(), cli.restarts) {
+                    restarts.push(Instant::now());
+                    log.line(&format!(
+                        "SparkCore crashed: starting Spark again ({} of {} this hour)",
+                        restarts.len(),
+                        cli.restarts
+                    ));
+                    // Relaunching at once fails again.
+                    thread::sleep(Duration::from_secs(10));
+                    continue 'session;
+                }
+                if outcome.core_crashed && !outcome.stop_requested && cli.restarts > 0 {
+                    log.line("SparkCore crashed: restart limit reached, not starting again");
+                }
+                return Ok(());
+            }
+            if !vm::should_retry(&policy, attempt, &outcome) {
+                break;
+            }
+            // Relaunching at once fails again.
+            thread::sleep(Duration::from_secs(10));
         }
-        log.line(&format!("starting Spark, attempt {attempt}"));
-        let started = Instant::now();
-        let outcome = run_vm_once(cli, layout, &policy, &mut pending_url, log)?;
-        log.line(&format!(
-            "Spark exited after {} s (ready: {}, clean exit: {}, crash marker: {}, hung: {})",
-            started.elapsed().as_secs(),
-            outcome.ready,
-            outcome.exit_ok,
-            outcome.failure_marker,
-            outcome.timed_out
-        ));
-        if !vm::start_failed(&outcome) {
-            return Ok(());
-        }
-        if !vm::should_retry(&policy, attempt, &outcome) {
-            break;
-        }
-        // Relaunching at once fails again.
-        thread::sleep(Duration::from_secs(10));
+        break;
     }
     Err(format!(
         "Spark failed to start {} times. See {} and {}",
@@ -478,7 +504,7 @@ fn run(cli: &Cli) -> Result<(), String> {
         // The flag also stops a launcher that is waiting between attempts.
         File::create(layout.stop_flag()).map_err(|e| format!("stop flag: {e}"))?;
         if !vm_running(&layout.root) {
-            println!("Spark is not running.");
+            println!("Spark is not running. A launcher waiting to start it again will not.");
             return Ok(());
         }
         return run_in_vm(cli, &layout, &vm::fex_command(&vm::stop_script(&layout)));
