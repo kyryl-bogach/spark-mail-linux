@@ -393,6 +393,29 @@ With that change, the `systemd-cat` launch mapped the main window in 14 seconds 
 On Omarchy, Spark's embedded Electron runtime also passes socket checks through the launcher with the existing Wine prefix and Bubblewrap mounts.
 Piped output still produces `EBADF` on that host, both before and after this change.
 
+## Private copies of the executable image
+
+On Spark 3.33.0 with Wine 11.16, each of Spark's seven processes held 245,748 kB of private memory for the `Spark Desktop.exe` image.
+Only the 12 kB header was backed by the file. The executable has 0x200 file alignment.
+
+Wine maps a section from the file only when the section's file offset is page-aligned.
+Otherwise Wine reads the section into anonymous memory, and each process pays for its own copy.
+
+`shims/realign-exe.py` moves each section to a 4 KiB file offset and pads it with zeros.
+Section contents, RVAs, and imports stay the same. The script corrects the debug directory's file offsets.
+It drops the Authenticode signature, because the move invalidates it. Wine does not check the signature.
+
+An isolated prefix compared both layouts first. Then the live installation ran the realigned executable with the account syncing:
+
+| Measurement | 0x200 alignment | 4 KiB alignment |
+| --- | --- | --- |
+| Private image memory per process | 245,748 kB | 0.2 to 0.9 MB |
+| Total Spark PSS, live account | 4.37 GB | 2.69 GB |
+
+The first total came after a longer uptime, so the real saving is closer to 1.5 GB.
+Spark ran about five hours with the realigned executable and no SparkCore exit.
+Install and update run the script after the Foundation patches. A failure only warns, because Spark also runs without it.
+
 ## Open observations
 
 These conditions were seen during a 3.30.12 install on Omarchy 4.0.3 with

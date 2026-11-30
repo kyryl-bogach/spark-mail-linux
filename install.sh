@@ -136,6 +136,8 @@ OUT_DIR="$app" "$root/shims/build.sh"
   echo 'warning: image paste and window recovery support were not built.' >&2
 python3 "$root/shims/patch-foundation.py"
 python3 "$root/shims/patch-iphlpapi.py"
+python3 "$root/shims/realign-exe.py" ||
+  echo 'warning: Spark Desktop.exe was not realigned. Spark uses more memory.' >&2
 "$root/install-handler.sh"
 "$root/bin/register-host-filetypes.sh"
 
