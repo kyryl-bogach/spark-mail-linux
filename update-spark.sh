@@ -62,6 +62,9 @@ fi
 OUT_DIR="$stage/app" "$root/shims/build.sh"
 SPARK_ROOT="$stage" python3 "$root/shims/patch-foundation.py"
 SPARK_ROOT="$stage" python3 "$root/shims/patch-iphlpapi.py"
+# Shared image pages are a memory optimization. Spark also runs without them.
+SPARK_ROOT="$stage" python3 "$root/shims/realign-exe.py" ||
+  echo 'warning: Spark Desktop.exe was not realigned. Spark uses more memory.' >&2
 python3 "$metadata" verify "$stage/app"
 # Confirm that the user service manager is available before stopping Spark.
 systemctl --user show-environment >/dev/null

@@ -64,6 +64,7 @@ OUT_DIR=app ./shims/build.sh
 ./bin/build-wine-helpers.sh
 python3 shims/patch-foundation.py
 python3 shims/patch-iphlpapi.py
+python3 shims/realign-exe.py
 ./install-handler.sh
 ./bin/register-host-filetypes.sh
 ./run-spark.sh
