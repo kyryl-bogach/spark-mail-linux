@@ -1,0 +1,24 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check desktop dependencies
+        run: /usr/bin/python3 -c 'from gi.repository import Gio, GLib'
+      - name: Test the launcher and helpers
+        run: /usr/bin/python3 -m unittest discover -s tests
+      - name: Test the Omarchy plugin
+        run: /usr/bin/python3 -m unittest discover -s integrations/omarchy

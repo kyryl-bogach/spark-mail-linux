@@ -219,14 +219,14 @@ displays.
 read-only, every 15 seconds, for rows where `unseen = 1 AND inInbox = 1 AND
 inSent = 0`. It calls `notify-send` for each new row.
 
-Two details matter in the watermark logic:
+Spark can insert a row before it sets the inbox and unseen flags.
+A newer message can match first. A single watermark then skips the older message.
 
-- On first run the watermark adopts the current maximum primary key, so the
-  existing backlog produces no notifications.
-- The watermark advances only past rows that matched the filter. Spark inserts
-  a message row before it sets the inbox and unseen flags. A watermark that
-  tracked the maximum key over every row could step over a message during that
-  gap, and never notify for it.
+On the first poll, the watcher adopts the current maximum key and skips the backlog.
+Later polls advance the watermark and retain up to 128 unmatched keys for four more polls.
+The watcher drops sent messages and removes a key when the message matches.
+The state file stores keys and retry counts, so a restart preserves pending checks.
+If Spark takes longer to set the flags or the queue fills, the watcher can miss a notification.
 
 A `flock` guard keeps the OAuth callback path, which also runs the launcher,
 from starting a second watcher.
@@ -428,7 +428,7 @@ Desktop.exe`, the V8 snapshots, and most of the SparkCore bundle. The later
 errors (`Error loading V8 startup snapshot file`, `Cannot find module
 '@readdle/sparkcore-win'`) pointed nowhere near the real cause. Recovery:
 compare `bsdtar -tf` against the extracted tree, then extract the missing
-entries with `bsdtar -T`. `install.sh` now runs this check on every install.
+entries with `bsdtar -T`. The installer and updater share this check in `bin/spark-update.py`.
 
 **GPU process failure.** The first launch failed with `GPU process isn't
 usable. Goodbye.` Adding Electron's `--disable-gpu` argument worked. The same

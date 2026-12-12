@@ -53,13 +53,16 @@ image clipboard converter and the window recovery helper with `winegcc` from
 the bundled runtime or the system. If that build fails, the script warns and
 continues. It stops with a clear error if a required step fails.
 
-If you must install manually, run these commands from the repository root:
+Both paths require an empty or absent `app/` directory.
+The extraction helper checks the manifest and retries missing entries once.
+
+If you must install manually, run these commands from the repository root.
+If extraction fails, stop before you build the shims.
 
 ```bash
 sudo pacman -S wine bubblewrap python python-gobject libarchive clang binutils libnotify desktop-file-utils xdg-utils xorg-xprop xdg-desktop-portal wl-clipboard
 
-mkdir -p app
-bsdtar -xf /path/to/Spark.exe -C app
+python3 bin/spark-update.py extract /path/to/Spark.exe app
 OUT_DIR=app ./shims/build.sh
 ./bin/build-wine-helpers.sh
 python3 shims/patch-foundation.py
@@ -70,15 +73,11 @@ python3 shims/realign-exe.py
 ./run-spark.sh
 ```
 
-Warning: the manual path has no extraction check. A silent partial extraction
-causes confusing errors later (see Caveats). Prefer `./install.sh`.
-
 ## 4. Verify the installation
 
 Check every item. A live process alone does not prove a successful startup.
 
-1. Extraction: `install.sh` already verified it. On the manual path, compare
-   `bsdtar -tf Spark.exe` against the files under `app/`.
+1. Confirm that the extraction helper succeeded before you build the shims.
 2. Shims: `sprkenv.dll` and `sprkiphl.dll` exist beside `Spark Desktop.exe`.
 3. Patches: `objdump -p` on `Foundation.dll` lists imports from `sprkenv.dll`
    and `sprkiphl.dll`. Its path relative to `app/` is
@@ -174,6 +173,14 @@ or `Cannot find module '@readdle/sparkcore-win'`. Fix: remove the `app/`
 directory and run `./install.sh` again. Accounts and settings live outside
 `app/`, so nothing is lost. The script refuses to overwrite an existing
 `app/`; that guard is what forces the clean re-extraction.
+
+**The launcher exits without a window.** Some terminals export `ELECTRON_RUN_AS_NODE`.
+With this variable set, Spark 3.33.3.141968 exited before it reported its version.
+If your shell sets this variable, clear it for one launch.
+
+```bash
+env -u ELECTRON_RUN_AS_NODE ./run-spark.sh
+```
 
 **GPU process failure.** On one Omarchy host, the first launch failed with
 `GPU process isn't usable. Goodbye.` The same version starts with the default

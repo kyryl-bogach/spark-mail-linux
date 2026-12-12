@@ -47,17 +47,7 @@ printf '%s\n' "$release" > "$stage/release.json"
 chmod 700 "$stage"
 curl --proto '=https' --proto-redir '=https' -fL --retry 3 "${fields[3]}" -o "$stage/Spark.exe"
 [ "$(stat -c %s "$stage/Spark.exe")" = "${fields[4]}" ] || { echo 'error: installer size mismatch.' >&2; exit 1; }
-[ "$(head -c 2 "$stage/Spark.exe")" = MZ ] || { echo 'error: installer is not a Windows executable.' >&2; exit 1; }
-mkdir "$stage/app"
-# Validate archive paths before extraction. Recover libarchive's partial extraction once.
-python3 "$metadata" missing "$stage/Spark.exe" "$stage/app" > "$stage/missing"
-bsdtar -xf "$stage/Spark.exe" -C "$stage/app"
-python3 "$metadata" missing "$stage/Spark.exe" "$stage/app" > "$stage/missing"
-if [ -s "$stage/missing" ]; then
-  bsdtar -xf "$stage/Spark.exe" -C "$stage/app" -T "$stage/missing"
-  python3 "$metadata" missing "$stage/Spark.exe" "$stage/app" > "$stage/missing"
-fi
-[ ! -s "$stage/missing" ] || { echo 'error: extraction is incomplete.' >&2; exit 1; }
+python3 "$metadata" extract "$stage/Spark.exe" "$stage/app"
 [ "$(python3 "$metadata" version "$stage/app")" = "$version" ] || { echo 'error: extracted version mismatch.' >&2; exit 1; }
 OUT_DIR="$stage/app" "$root/shims/build.sh"
 SPARK_ROOT="$stage" python3 "$root/shims/patch-foundation.py"

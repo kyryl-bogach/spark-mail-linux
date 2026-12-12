@@ -5,7 +5,7 @@ Two DLL shims prevent known crashes. Scripts handle launch, browser login, and n
 
 This project is unofficial. Readdle does not support it.
 
-**Verified:** Spark 3.32.3.141489 starts on Arch Linux with Wine 11.16.
+**Verified:** Spark 3.33.3.141968 starts on Omarchy 4.6.1 with Wine 11.16.
 
 <img src="docs/screenshots/spark-desktop.png" alt="Spark Desktop on Linux with an empty inbox" width="640">
 
@@ -24,8 +24,12 @@ See [INSTALLATION.md](INSTALLATION.md) for dependencies, setup options, and trou
 
 ## What works
 
-Spark 3.32.3.141489 runs and loads SparkCore.
-Mail, calendar, attachments, and notification delivery still need checks on this version.
+Spark 3.33.3.141968 passed startup checks in an isolated Wine prefix.
+The checks confirmed the runtime version, a visible window, and Foundation in the main process.
+The live session also passed the window check and read-only CLI checks.
+
+The notification watcher could read the live database.
+Mail delivery, the calendar interface, attachments, and notification delivery still need checks on this version.
 
 Spark 3.30.10 and 3.30.11 passed checks for login, inbox, calendar, mail delivery, attachments, and notifications.
 Separate checks confirm host links, clipboard text, image paste, and DOCX, XLSX, and CSV attachments in drafts.
@@ -45,7 +49,7 @@ Then run:
 
 The wrapper reuses the desktop's Wine environment. Spark Desktop must remain open.
 
-Read-only account, folder, and email commands passed checks on earlier versions.
+CLI 1.4.4 passed help, version, and read-only account, folder, inbox, and calendar checks with Spark 3.33.3.141968.
 Triage and send operations remain unverified.
 
 To add `spark` to your PATH, run these commands from the repository root:
@@ -94,12 +98,15 @@ The updater prepares and validates the new application before it stops Spark.
 It backs up the current installation under `archive/`, replaces the application, and restarts Spark.
 It preserves the Wine prefix and runtime.
 
-Checks cover the version, visible window, SparkCore, CLI help, and CLI version.
+The updater checks the runtime version, CLI help, and CLI version.
+It checks the same main process twice, two seconds apart.
+Both checks require a visible window and the Foundation DLL in that process.
 The updater also attempts a read-only account query. These checks do not verify mail or calendar operations.
 
 If startup fails, inspect the saved logs before recovery. The updater never restores older mailbox state automatically.
 
-After successful checks, the updater keeps the newest backup and the newest update directory.
+After successful checks, the updater keeps the newest complete backup and the newest update directory.
+A partial copy does not count toward the backup limit.
 Set `SPARK_KEEP_BACKUPS` in `spark.local.env` to keep more.
 The updater requires the repository installation, a user systemd session, and Hyprland.
 For custom application or prefix paths, use [the manual update and rollback procedure](AGENTS.md#update-spark).
@@ -115,6 +122,17 @@ For custom application or prefix paths, use [the manual update and rollback proc
 
 Read [AGENTS.md](AGENTS.md) for project rules and maintenance procedures.
 See [the investigation](docs/investigation.md) for Wine failures and compatibility fixes.
+
+See [feature ideas and maintenance priorities](docs/ideas.md) for proposed work.
+
+Run both test suites without Wine or a live mailbox.
+
+```bash
+python3 -m unittest discover -s tests
+python3 -m unittest discover -s integrations/omarchy
+```
+
+GitHub Actions runs both suites on pull requests and pushes to `main`.
 
 Enable the commit guard:
 

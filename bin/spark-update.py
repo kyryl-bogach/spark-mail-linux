@@ -9,6 +9,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -16,7 +17,9 @@ import xml.etree.ElementTree as ET
 FEED = 'https://downloads.sparkmailapp.com/Spark3/win/dist/appcast.xml'
 NOTES = 'https://sparkmailapp.com/spark3/win/changelog'
 NS = '{http://www.andymatuschak.org/xml-namespaces/sparkle}'
-CORE = 'resources/app.asar.unpacked/node_modules/@readdle/sparkcore-win/bin/Release/SparkCore.bundle'
+PACKAGE = 'resources/app.asar.unpacked/node_modules/@readdle/sparkcore-win'
+CORE = f'{PACKAGE}/bin/Release/SparkCore.bundle'
+APP_FILES = ('Spark Desktop.exe', 'resources.pak', 'snapshot_blob.bin', 'v8_context_snapshot.bin')
 # Match only the directories that update-spark.sh creates with mktemp.
 UPDATER_DIRS = {kind: re.compile(kind + r'-\d+\.\d+\.\d+\.\d+-[A-Za-z0-9]{6}')
                 for kind in ('pre-update', 'update')}
@@ -87,17 +90,49 @@ def check(app):
                 available=version_key(latest['version']) > version_key(current))
 
 
-def missing_entries(installer, app):
+def installer_entries(installer):
+    with Path(installer).open('rb') as stream:
+        if stream.read(2) != b'MZ':
+            raise ValueError('The installer is not a Windows executable')
     manifest = subprocess.check_output(['bsdtar', '-tf', str(installer)], text=True)
-    missing = []
+    entries = []
     for entry in manifest.splitlines():
         name = entry.replace('\\', '/').removeprefix('./').rstrip('/')
         path = PurePosixPath(name)
         if path.is_absolute() or '..' in path.parts or ':' in name:
             raise ValueError('Unsafe installer entry')
-        if name and not (Path(app) / name).exists():
-            missing.append(entry)
-    return missing
+        if name:
+            entries.append((entry, name))
+    if not entries:
+        raise ValueError('Empty installer manifest')
+    return entries
+
+
+def extract(installer, app):
+    entries = installer_entries(installer)
+    app = Path(app)
+    app.mkdir(parents=True, exist_ok=True)
+    if any(app.iterdir()):
+        raise ValueError('Extract Spark into an empty directory')
+    command = ['bsdtar', '-xf', str(installer), '-C', str(app)]
+    subprocess.run(command, check=True)
+    # libarchive can report success after it extracts only part of an NSIS archive.
+    missing = [entry for entry, name in entries if not (app / name).exists()]
+    if missing:
+        print(f'Extraction missed {len(missing)} entries. Retrying once.', file=sys.stderr)
+        with tempfile.NamedTemporaryFile(mode='w') as retry:
+            retry.write('\n'.join(missing) + '\n')
+            retry.flush()
+            subprocess.run([*command, '-T', retry.name], check=True)
+        if any(not (app / name).exists() for _, name in entries):
+            raise ValueError('Extraction is incomplete after one recovery pass')
+    require_files(app, *APP_FILES, f'{PACKAGE}/package.json')
+
+
+def require_files(app, *names):
+    for name in names:
+        if not (app / name).is_file():
+            raise ValueError(f'Missing application file: {name}')
 
 
 def verify_imports(app):
@@ -113,9 +148,19 @@ def verify_imports(app):
             raise ValueError(f'Missing {dll}')
     if re.search(r'DLL Name: (?:USERENV|IPHLPAPI)\.dll', output, re.I):
         raise ValueError('Foundation still has unpatched imports')
-    for name in ('Spark Desktop.exe', f'{CORE}/spark.exe', 'resources.pak', 'snapshot_blob.bin', 'v8_context_snapshot.bin'):
-        if not (Path(app) / name).is_file():
-            raise ValueError(f'Missing application file: {name}')
+    require_files(Path(app), *APP_FILES, f'{CORE}/spark.exe')
+
+
+def is_helper(root, command):
+    # The launcher runs python3 with the script as its first argument.
+    return (len(command) > 1 and os.path.basename(command[0]) == b'python3' and
+            command[1] in {os.fsencode(Path(root) / 'bin' / name) for name in
+                           ('mail-notify.py', 'clipboard-image-watch.py', 'close-tray.py')})
+
+
+def is_main(command):
+    return (command[0].replace(b'\\', b'/').split(b'/')[-1].lower() == b'spark desktop.exe'
+            and not any(arg.startswith(b'--type=') for arg in command))
 
 
 def owned_processes(root, prefix, proc=Path('/proc')):
@@ -126,10 +171,7 @@ def owned_processes(root, prefix, proc=Path('/proc')):
             command = (path.parent / 'cmdline').read_bytes().split(b'\0')
             wine = (os.fsencode(f'SPARK_ROOT={root}') in env and
                     os.fsencode(f'WINEPREFIX={prefix}') in env)
-            helper = any(arg in (os.fsencode(str(Path(root) / 'bin' / name))
-                                for name in ('mail-notify.py', 'clipboard-image-watch.py', 'close-tray.py'))
-                         for arg in command)
-            if wine or helper:
+            if wine or is_helper(root, command):
                 result.append(int(path.parent.name))
         except (OSError, ValueError):
             continue
@@ -141,10 +183,9 @@ def stop_helpers(root, prefix):
     for pid in owned_processes(root, prefix):
         try:
             command = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
-            if any(arg.endswith(b'/mail-notify.py') or arg.endswith(b'/clipboard-image-watch.py')
-                   or arg.endswith(b'/close-tray.py') for arg in command):
+            if is_helper(root, command):
                 os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (FileNotFoundError, ProcessLookupError):
             pass
 
 
@@ -152,18 +193,16 @@ def stop_main(root, prefix):
     for pid in owned_processes(root, prefix):
         try:
             command = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
-            main = any(arg.lower().endswith(b'spark desktop.exe') for arg in command)
-            if main and not any(arg.startswith(b'--type=') for arg in command):
+            if is_main(command):
                 os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (FileNotFoundError, ProcessLookupError):
             pass
     for _ in range(100):
         active = False
         for pid in owned_processes(root, prefix):
             try:
                 command = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
-                active |= (any(arg.lower().endswith(b'spark desktop.exe') for arg in command)
-                           and not any(arg.startswith(b'--type=') for arg in command))
+                active |= is_main(command)
             except FileNotFoundError:
                 pass
         if not active:
@@ -189,43 +228,61 @@ def wait_stopped(root, prefix):
     raise ValueError('Spark processes remain active. The application was not replaced.')
 
 
+def visible_desktops(root, prefix, proc=Path('/proc')):
+    owned = set(owned_processes(root, prefix, proc))
+    windows = json.loads(subprocess.check_output(['hyprctl', 'clients', '-j'], timeout=5))
+    visible = set()
+    for window in windows:
+        pid = window.get('pid')
+        if (pid not in owned or window.get('class', '').lower() != 'spark desktop.exe'
+                or window.get('hidden') or not window.get('mapped')):
+            continue
+        process = proc / str(pid)
+        try:
+            command = (process / 'cmdline').read_bytes().split(b'\0')
+            if is_main(command) and '/Foundation.dll' in (process / 'maps').read_text():
+                visible.add(pid)
+        except OSError:
+            continue
+    return visible
+
+
 def startup(root, prefix, version, log=None):
     if installed_version(Path(root) / 'app') != version:
         raise ValueError('Installed version does not match the update')
     for _ in range(60):
-        processes = owned_processes(root, prefix)
-        core_loaded = False
-        for pid in processes:
-            try:
-                core_loaded |= '/Foundation.dll' in Path(f'/proc/{pid}/maps').read_text()
-            except OSError:
-                pass
-        windows = json.loads(subprocess.check_output(['hyprctl', 'clients', '-j'], timeout=5))
-        visible = any(w.get('class', '').lower() == 'spark desktop.exe' and
-                      w.get('pid') in processes and not w.get('hidden', False) and
-                      w.get('mapped', True) for w in windows)
+        desktops = visible_desktops(root, prefix)
         runtime_version = log is None or (Path(log).is_file() and version in Path(log).read_text(errors='replace'))
-        if visible and core_loaded and runtime_version:
+        if desktops and runtime_version:
             time.sleep(2)
-            if set(processes) & set(owned_processes(root, prefix)):
+            if desktops & visible_desktops(root, prefix):
                 return
         time.sleep(1)
     raise ValueError('Startup was not confirmed. Check the saved launch log.')
 
 
+def complete_backup(path):
+    # The updater moves the app last. A failed copy or a rollback leaves no app.
+    return ((path / 'app/Spark Desktop.exe').is_file() and (path / 'prefix').is_dir()
+            and (path / 'test-home').is_dir())
+
+
 def prune(archive, backup, stage, keep):
     """Keep the current backup and update directory and the newest older ones, up to keep each."""
-    if not (Path(backup).is_dir() and Path(stage).is_dir()):
-        raise ValueError('The current update directory is missing. No backups were removed.')
+    if not (complete_backup(Path(backup)) and Path(stage).is_dir()):
+        raise ValueError('The current backup or update directory is incomplete. No backups were removed.')
     removed = 0
     for kind, current in (('pre-update', Path(backup)), ('update', Path(stage))):
         # Never follow a symbolic link out of the archive.
         older = [path for path in Path(archive).iterdir()
                  if path != current and UPDATER_DIRS[kind].fullmatch(path.name)
                  and path.is_dir() and not path.is_symlink()]
-        # An attempt that stopped before the copy leaves an empty backup. Remove those first.
-        older.sort(key=lambda path: (any(path.iterdir()), path.stat().st_mtime), reverse=True)
-        for path in older[int(keep) - 1:]:
+        older.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+        slots = int(keep) - 1
+        for path in older:
+            if slots and (kind == 'update' or complete_backup(path)):
+                slots -= 1
+                continue
             shutil.rmtree(path)
             removed += 1
     return removed
@@ -237,8 +294,8 @@ def main():
         print(json.dumps(check(args[0])))
     elif command == 'version':
         print(installed_version(args[0]))
-    elif command == 'missing':
-        print('\n'.join(missing_entries(*args)), end='')
+    elif command == 'extract':
+        extract(*args)
     elif command == 'verify':
         verify_imports(args[0])
     elif command == 'startup':
@@ -263,4 +320,4 @@ if __name__ == '__main__':
     except ValueError as error:
         sys.exit(f'error: {error}')
     except (OSError, KeyError, TypeError, struct.error, ET.ParseError, subprocess.SubprocessError):
-        sys.exit('error: Spark update check failed. No account data was printed.')
+        sys.exit(f'error: Spark {sys.argv[1]} failed. No account data was printed.')

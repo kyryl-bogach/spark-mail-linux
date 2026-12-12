@@ -74,14 +74,57 @@ class MetadataTests(unittest.TestCase):
 
     @mock.patch.object(update.subprocess, 'check_output')
     def test_manifest_normalizes_windows_paths_and_rejects_escape(self, output):
-        with tempfile.TemporaryDirectory() as app:
-            (Path(app) / 'present').touch()
+        with tempfile.TemporaryDirectory() as directory:
+            installer = Path(directory) / 'Spark.exe'
+            installer.write_bytes(b'MZ')
             output.return_value = './present\nresources\\missing\n'
-            self.assertEqual(update.missing_entries('installer', app), ['resources\\missing'])
-            for entry in ('../outside', '/outside', 'C:\\outside'):
+            self.assertEqual(update.installer_entries(installer), [
+                ('./present', 'present'), ('resources\\missing', 'resources/missing')])
+            for entry in ('../outside', '/outside', 'C:\\outside', ''):
                 output.return_value = entry
                 with self.assertRaises(ValueError):
-                    update.missing_entries('installer', app)
+                    update.extract(installer, installer.parent / 'app')
+                self.assertFalse((installer.parent / 'app').exists())
+            installer.write_bytes(b'bad')
+            with self.assertRaisesRegex(ValueError, 'Windows executable'):
+                update.installer_entries(installer)
+
+    @mock.patch.object(update.subprocess, 'run')
+    @mock.patch.object(update.subprocess, 'check_output')
+    def test_extraction_recovers_only_missing_entries_once(self, output, run):
+        with tempfile.TemporaryDirectory() as directory:
+            installer = Path(directory) / 'Spark.exe'
+            installer.write_bytes(b'MZ')
+            app = Path(directory) / 'app'
+            package = f'{update.PACKAGE}/package.json'
+            output.return_value = '\n'.join([*update.APP_FILES, package])
+
+            def unpack(command, **kwargs):
+                if '-T' in command:
+                    self.assertEqual(command[-2], '-T')
+                    self.assertEqual(Path(command[-1]).read_text(), package + '\n')
+                    (app / package).parent.mkdir(parents=True)
+                    (app / package).touch()
+                else:
+                    for name in update.APP_FILES:
+                        (app / name).touch()
+
+            run.side_effect = unpack
+            with mock.patch.object(update.sys, 'stderr'):
+                update.extract(installer, app)
+            self.assertEqual(run.call_count, 2)
+            with self.assertRaisesRegex(ValueError, 'empty directory'):
+                update.extract(installer, app)
+
+    @mock.patch.object(update.subprocess, 'run')
+    @mock.patch.object(update.subprocess, 'check_output', return_value='missing')
+    def test_failed_recovery_aborts_after_one_retry(self, output, run):
+        with tempfile.TemporaryDirectory() as directory:
+            installer = Path(directory) / 'Spark.exe'
+            installer.write_bytes(b'MZ')
+            with mock.patch.object(update.sys, 'stderr'), self.assertRaisesRegex(ValueError, 'incomplete'):
+                update.extract(installer, Path(directory) / 'app')
+            self.assertEqual(run.call_count, 2)
 
     @mock.patch.object(update.subprocess, 'check_output')
     def test_imports_require_exact_known_functions(self, output):
@@ -134,6 +177,68 @@ DLL Name: sprkiphl.dll
                 (directory / 'cmdline').write_bytes(b'Spark Desktop.exe\0')
             self.assertEqual(update.owned_processes('/spark', '/spark/prefix', proc), [1])
 
+    def test_only_launcher_helper_commands_belong_to_this_installation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            proc = Path(temporary)
+            script = b'/spark/bin/mail-notify.py'
+            commands = [
+                [b'python3', script], [b'/usr/bin/python3', b'/spark/bin/close-tray.py', b'/spark/prefix'],
+                [b'python3', b'/spark/bin/clipboard-image-watch.py'],
+                [b'editor', script], [b'python3', b'other.py', script],
+                [b'python3', b'/other/bin/mail-notify.py'],
+            ]
+            for pid, command in enumerate(commands, 1):
+                directory = proc / str(pid)
+                directory.mkdir()
+                (directory / 'environ').write_bytes(b'')
+                (directory / 'cmdline').write_bytes(b'\0'.join(command))
+            self.assertCountEqual(update.owned_processes('/spark', '/spark/prefix', proc), [1, 2, 3])
+
+    @mock.patch.object(update.os, 'kill')
+    @mock.patch.object(update, 'owned_processes', return_value=[1, 2])
+    def test_helper_stop_rechecks_the_command_before_signalling(self, processes, kill):
+        with mock.patch.object(Path, 'read_bytes', side_effect=[
+                b'editor\0/spark/bin/mail-notify.py', b'python3\0/spark/bin/mail-notify.py']):
+            update.stop_helpers('/spark', '/spark/prefix')
+        kill.assert_called_once_with(2, update.signal.SIGTERM)
+
+    @mock.patch.object(update.subprocess, 'check_output')
+    def test_window_must_belong_to_the_main_process_with_foundation(self, output):
+        with tempfile.TemporaryDirectory() as temporary:
+            proc = Path(temporary)
+            main = proc / '1'
+            main.mkdir()
+            (main / 'environ').write_bytes(b'SPARK_ROOT=/spark\0WINEPREFIX=/spark/prefix')
+            window = {'class': 'Spark Desktop.exe', 'pid': 1, 'mapped': True}
+
+            def visible(**changes):
+                output.return_value = json.dumps([dict(window, **changes)])
+                return update.visible_desktops('/spark', '/spark/prefix', proc)
+
+            (main / 'cmdline').write_bytes(b'C:\\app\\Spark Desktop.exe\0')
+            (main / 'maps').write_text('/app/Foundation.dll')
+            self.assertEqual(visible(), {1})
+            self.assertFalse(visible(hidden=True))
+            self.assertFalse(visible(mapped=False))
+            self.assertFalse(visible(pid=2))
+            (main / 'maps').write_text('')
+            self.assertFalse(visible())
+            (main / 'maps').write_text('/app/Foundation.dll')
+            (main / 'cmdline').write_bytes(b'Spark Desktop.exe\0--type=renderer')
+            self.assertFalse(visible())
+
+    @mock.patch.object(update.time, 'sleep')
+    @mock.patch.object(update, 'installed_version', return_value='3.32.3.141500')
+    def test_startup_requires_the_same_desktop_after_the_delay(self, version, sleep):
+        with mock.patch.object(update, 'visible_desktops', side_effect=[{1}, {1}]):
+            update.startup('/spark', '/spark/prefix', version.return_value)
+        sleep.assert_called_once_with(2)
+        for second in (set(), {2}):
+            with self.subTest(second=second), mock.patch.object(
+                    update, 'visible_desktops', side_effect=[{1}, second] + [set()] * 59):
+                with self.assertRaisesRegex(ValueError, 'Startup was not confirmed'):
+                    update.startup('/spark', '/spark/prefix', version.return_value)
+
     def archive_fixture(self, directory):
         archive = Path(directory) / 'archive'
         outside = Path(directory) / 'outside'
@@ -146,7 +251,12 @@ DLL Name: sprkiphl.dll
         for age, name in enumerate(reversed(names)):
             path = archive / name
             path.mkdir(parents=True)
-            (path / 'data').touch()
+            if name.startswith('pre-update-'):
+                for component in ('app', 'prefix', 'test-home'):
+                    (path / component).mkdir()
+                (path / 'app/Spark Desktop.exe').touch()
+            else:
+                (path / 'data').touch()
             os.utime(path, (1000 - age, 1000 - age))
         (archive / 'pre-update-3.31.0.140987-isfile').touch()
         (archive / 'pre-update-3.30.0.140000-linked').symlink_to(outside)
@@ -176,6 +286,25 @@ DLL Name: sprkiphl.dll
             self.assertTrue((archive / 'update-3.32.2.141404-olderA').exists())
             self.assertFalse(empty.exists())
             self.assertFalse((archive / 'pre-update-3.32.1.141358-oldest').exists())
+
+    def test_partial_copy_does_not_replace_an_older_complete_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive, _ = self.archive_fixture(directory)
+            partial = archive / 'pre-update-3.32.3.141500-copied'
+            (partial / 'prefix').mkdir(parents=True)
+            (partial / 'test-home').mkdir()
+            self.prune(archive, '2')
+            self.assertTrue((archive / 'pre-update-3.32.2.141404-olderA').exists())
+            self.assertFalse(partial.exists())
+
+    def test_incomplete_current_backup_blocks_pruning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive, _ = self.archive_fixture(directory)
+            (archive / 'pre-update-3.32.3.141500-currnt/app/Spark Desktop.exe').unlink()
+            before = set(archive.iterdir())
+            with self.assertRaises(ValueError):
+                self.prune(archive, '1')
+            self.assertEqual(set(archive.iterdir()), before)
 
 
 class UpdaterShellTests(unittest.TestCase):
@@ -212,6 +341,9 @@ class UpdaterShellTests(unittest.TestCase):
             'if cmd == "check": print(' + repr(json.dumps(dict(available=True,
                 installed='3.32.2.141404', version='3.32.3.141500',
                 url='https://downloads.sparkmailapp.com/Spark3/win/dist/3.32.3.141500/Spark.exe', size=2))) + ')\n'
+            'elif cmd == "extract":\n'
+            ' if os.getenv("FAIL_EXTRACT"): sys.exit(1)\n'
+            ' app = pathlib.Path(args[1]); app.mkdir(); (app / "new").touch()\n'
             'elif cmd == "version": print("3.32.3.141500")\n'
             'elif cmd == "startup" and os.getenv("FAIL_STARTUP"): sys.exit(1)\n'
             'elif cmd == "prune": (pathlib.Path(__file__).resolve().parents[1] / "prune.args").write_text(" ".join(args))\n'
@@ -219,7 +351,6 @@ class UpdaterShellTests(unittest.TestCase):
             ' sys.exit(1)\n')
         scripts = {
             'curl': '#!/bin/bash\nprintf MZ > "${@: -1}"\n',
-            'bsdtar': '#!/bin/bash\nwhile [ "$1" != -C ]; do shift; done\nmkdir -p "$2"\nprintf new > "$2/new"\n',
             'systemctl': '#!/bin/sh\nexit 0\n',
             'systemd-run': '#!/bin/sh\nexit 0\n',
             'sleep': '#!/bin/sh\nexit 0\n',
@@ -255,6 +386,14 @@ class UpdaterShellTests(unittest.TestCase):
             self.assertEqual((root / 'Foundation.original.dll').read_text(), 'new foundation')
             stage = next((root / 'archive').glob('update-*'))
             self.assertEqual((root / 'prune.args').read_text(), f'{root}/archive {backup} {stage} 1')
+
+    def test_extraction_failure_stops_before_shutdown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, env = self.prepared_fixture(directory)
+            result = self.run_script(root, dict(env, FAIL_EXTRACT='1'))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn('Spark will stop', result.stdout)
+            self.assertTrue((root / 'app/original').exists())
 
     def test_failed_startup_keeps_all_backups(self):
         with tempfile.TemporaryDirectory() as directory:
