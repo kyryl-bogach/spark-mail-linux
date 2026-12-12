@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
-IMAGES = ('omarchy-plugin.png', 'omarchy-plugin-indicators.png')
+IMAGES = ('omarchy-plugin.png', 'omarchy-plugin-indicators.png', 'omarchy-calendar.png')
 
 
 def main():
@@ -35,9 +35,15 @@ def main():
         else:
             (ui / source.name).symlink_to(source)
     widget = (ROOT / 'integrations/omarchy/BarWidget.qml').read_text()
-    widget = widget.replace('  manageIpc: false', '  manageIpc: false\n  property alias previewPopup: popup\n  property alias previewUpdateAction: updateAction', 1)
+    widget = widget.replace('  manageIpc: false', """  manageIpc: false
+  property alias previewPopup: popup
+  property alias previewUpdateAction: updateAction
+  property alias previewFlick: flick
+  property alias previewEntries: entries
+  property alias previewKeys: keys""", 1)
     plugin = stage / 'plugin'
     plugin.mkdir()
+    shutil.copytree(HERE.parent / 'i18n', plugin / 'i18n')
     (plugin / 'BarWidget.qml').write_text(widget)
     shutil.copy2(HERE / 'mock_helper.py', stage / 'mock_helper.py')
     shutil.copy2(HERE / 'shell.qml', stage / 'shell.qml')
@@ -56,7 +62,7 @@ def main():
             process.communicate()
         raise SystemExit(f'Screenshot preview timed out. Temporary files: {stage}')
     (stage / 'preview.log').write_text(output)
-    if process.returncode or any(term in output for term in ('ReferenceError', 'TypeError', 'Binding loop', 'CAPTURE_FAILED')):
+    if process.returncode or any(term in output for term in ('ReferenceError', 'TypeError', 'Binding loop', 'Unable to assign', 'CAPTURE_FAILED')):
         raise SystemExit(f'Screenshot preview failed. Inspect {stage / "preview.log"}')
     for name in IMAGES:
         image = stage / name

@@ -70,6 +70,9 @@ def write_state(database, mark, pending):
 
 
 def notify(sender, subject):
+    if os.environ.get('SPARK_NOTIFY_PRIVATE') == '1':
+        sender, subject = 'Spark', 'New mail'
+
     # '--' guards against a subject that starts with '-', which notify-send
     # would otherwise read as an option and reject.
     subprocess.run(['notify-send', '-a', 'Spark', '-i', 'mail-unread', '--',

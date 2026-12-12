@@ -1,13 +1,14 @@
 """Check the Spark boundary with sample data and no mailbox writes."""
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 import subprocess
 import time
 import unittest
 from unittest import mock
 from helper import (
-    calendar_view, focus_window, inbox, open_calendar, open_email, open_spark,
+    focus_window, inbox, open_calendar, open_email, open_spark,
     overview, parse_emails, parse_events,
 )
 
@@ -42,14 +43,11 @@ class CalendarTests(unittest.TestCase):
             time.tzset()
         self.addCleanup(restore)
 
-    def view(self, *rows, today=date(2026, 10, 6)):
-        return calendar_view('ok', parse_events(calendar_output(*rows)), today)
-
     def test_json_preserves_titles_and_absolute_times(self):
         rows = parse_events(calendar_output(event(title='Review: <b>two  spaces</b>')))
         self.assertEqual(rows[0]['title'], 'Review: <b>two  spaces</b>')
         self.assertEqual(rows[0]['day'], '2026-10-06')
-        self.assertEqual(rows[0]['time'], '15:00 – 15:30')
+        self.assertEqual(rows[0]['end_ms'] - rows[0]['start_ms'], 30 * 60000)
         self.assertEqual(rows[0]['start_ms'], int(datetime(2026, 10, 6, 13, tzinfo=timezone.utc).timestamp() * 1000))
 
     def test_empty_and_invalid_results_are_distinct(self):
@@ -64,9 +62,10 @@ class CalendarTests(unittest.TestCase):
         self.assertEqual(parse_events(calendar_output(*rows)), [])
 
     def test_all_day_events_remain_visible_without_indicator_times(self):
-        result = self.view(dict(event(), all_day=True, start='2026-10-06'))
-        self.assertEqual(result['events'], [{'title': 'Design review', 'time': 'All day', 'location': ''}])
-        self.assertEqual(result['start_times'], [])
+        row = parse_events(calendar_output(dict(event(), all_day=True, start='2026-10-06')))[0]
+        self.assertEqual(row['day'], '2026-10-06')
+        self.assertIsNone(row['start_ms'])
+        self.assertIsNone(row['end_ms'])
 
     def test_event_location_reaches_the_popup(self):
         cases = [({'location': ' Room 3 '}, 'Room 3'),
@@ -80,8 +79,8 @@ class CalendarTests(unittest.TestCase):
                  ({'conference_url': 'https://[invalid'}, ''), ({}, '')]
         for metadata, expected in cases:
             with self.subTest(metadata=metadata):
-                result = self.view(event(**metadata))
-                self.assertEqual(result['events'][0]['location'], expected)
+                row = parse_events(calendar_output(event(**metadata)))[0]
+                self.assertEqual('Online meeting' if row['online'] else row['location'], expected)
 
     def test_all_day_utc_midnight_is_grouped_by_local_date(self):
         rows = [event(title='Thursday meeting', start='2026-10-08T15:00:00+02:00',
@@ -91,9 +90,6 @@ class CalendarTests(unittest.TestCase):
         parsed = parse_events(calendar_output(*rows))
         self.assertEqual(parsed[1]['day'], '2026-10-09')
         self.assertIsNone(parsed[1]['start_ms'])
-        result = calendar_view('ok', parsed, date(2026, 10, 6))
-        self.assertEqual(result['label'], 'Thursday, Oct 8')
-        self.assertEqual([row['title'] for row in result['events']], ['Thursday meeting'])
 
     def test_all_day_dates_respect_offsets_and_preserve_date_only_values(self):
         cases = [('2026-10-08T22:00:00Z', '2026-10-09'),
@@ -107,26 +103,20 @@ class CalendarTests(unittest.TestCase):
                 self.assertEqual(parsed[0]['day'], expected)
                 self.assertIsNone(parsed[0]['start_ms'])
 
-    def test_today_tomorrow_and_later_day_labels(self):
-        cases = [('2026-10-06', 'Today'), ('2026-10-07', 'Tomorrow'), ('2026-10-08', 'Thursday, Oct 8')]
-        for day, label in cases:
-            with self.subTest(day=day):
-                result = self.view(event(start=day+'T15:00:00+02:00', end=day+'T15:30:00+02:00'))
-                self.assertEqual(result['label'], label)
-
-    def test_first_day_is_shown_and_later_start_times_remain_available(self):
-        result = self.view(event(title='Later', event_id='later', start='2026-10-07T00:05:00+02:00', end='2026-10-07T00:30:00+02:00'),
-                           dict(event(title='Today'), all_day=True))
-        self.assertEqual(result['label'], 'Today')
-        self.assertEqual([row['title'] for row in result['events']], ['Today'])
-        self.assertEqual(len(result['start_times']), 1)
+    def test_later_days_and_all_day_events_stay_in_order(self):
+        rows = parse_events(calendar_output(
+            event(title='Later', start='2026-10-07T00:05:00+02:00', end='2026-10-07T00:30:00+02:00'),
+            dict(event(title='Today'), all_day=True)))
+        self.assertEqual([row['title'] for row in rows], ['Today', 'Later'])
+        self.assertIsNone(rows[0]['start_ms'])
+        self.assertIsNotNone(rows[1]['start_ms'])
 
     def test_dst_fold_keeps_two_absolute_starts_distinct(self):
         rows = parse_events(calendar_output(
             event(start='2026-10-25T02:30:00+02:00', end='2026-10-25T02:45:00+02:00'),
             event(event_id='second', start='2026-10-25T02:30:00+01:00', end='2026-10-25T02:45:00+01:00')))
         self.assertEqual(rows[1]['start_ms'] - rows[0]['start_ms'], 3600000)
-        self.assertEqual(rows[0]['time'], rows[1]['time'])
+        self.assertEqual(rows[0]['day'], rows[1]['day'])
 
 
 class InboxTests(unittest.TestCase):
@@ -145,34 +135,51 @@ class InboxTests(unittest.TestCase):
     @mock.patch('helper.spark_running', return_value=True)
     def test_no_shared_accounts_are_not_reported_as_an_empty_inbox(self, running):
         with mock.patch('helper.run_cli', side_effect=[('ok', '{"emails":[]}'), ('ok', '{"accounts":[]}')]):
-            self.assertIn('No accounts shared', inbox()['status'])
+            self.assertEqual(inbox()['status'], 'noAccounts')
+
+
+    def test_account_failures_never_look_empty(self):
+        for failure, expected in [('error', 'accountError'), ('timeout', 'timeout'), ('ok', 'accountError')]:
+            with mock.patch('helper.run_cli', side_effect=[('ok', '{"emails":[]}'), (failure, '')]):
+                self.assertEqual(inbox()['status'], expected)
+
+    @mock.patch('helper.run_cli', return_value=('ok', email_output(flags=['unread'])))
+    def test_filter_and_page_are_sent_to_the_cli(self, cli):
+        result = inbox(2, True)
+        cli.assert_called_once_with('emails', '--json', '--page-size', '5', '--page', '2', '--filter', 'is:unread')
+        self.assertTrue(result['has_more'])
+        self.assertTrue(result['emails'][0]['unread'])
+
+    @mock.patch('helper.run_cli', return_value=('ok', email_output(subject='a' * 900)))
+    def test_bounds_labels(self, cli):
+        self.assertEqual(len(inbox()['emails'][0]['subject']), 512)
 
 
 class SnapshotTests(unittest.TestCase):
     @mock.patch('helper.subprocess.run')
     @mock.patch('helper.spark_running', return_value=True)
     def test_popup_reads_calendar_once_without_desktop_side_effects(self, running, run):
-        with mock.patch('helper.run_cli', side_effect=[('ok', calendar_output(event())), ('ok', email_output())]) as cli:
+        with mock.patch('helper.run_cli', side_effect=[('ok', email_output()), ('ok', calendar_output(event()))]) as cli:
             result = overview(datetime(2026, 10, 11, 12))
         self.assertEqual(cli.call_count, 2)
-        self.assertEqual(cli.call_args_list[0].args, ('events', '--start', '2026-10-11T12:00', '--end', '2026-10-13', '--json'))
-        self.assertEqual(cli.call_args_list[1].args, ('emails', '--json'))
+        self.assertEqual(cli.call_args_list[1].args, ('events', '--start', '2026-10-11T12:00', '--end', '2026-10-13', '--json'))
+        self.assertEqual(cli.call_args_list[0].args, ('emails', '--json', '--page-size', '5', '--page', '1'))
         self.assertEqual(len(result['emails']), 1)
         self.assertEqual(len(result['events']), 1)
-        self.assertEqual(len(result['event_starts_ms']), 1)
+        self.assertEqual(result['events_status'], 'ok')
         run.assert_not_called()
 
     @mock.patch('helper.spark_running', return_value=True)
     def test_calendar_error_preserves_mail(self, running):
-        with mock.patch('helper.run_cli', side_effect=[('ok', 'bad calendar'), ('ok', email_output())]):
+        with mock.patch('helper.run_cli', side_effect=[('ok', email_output()), ('ok', 'bad calendar')]):
             result = overview(datetime(2026, 10, 6, 12))
         self.assertEqual(len(result['emails']), 1)
         self.assertEqual(result['events'], [])
-        self.assertEqual(result['events_status'], 'Cannot read the Spark calendar')
+        self.assertEqual(result['events_status'], 'invalidCalendar')
 
     @mock.patch('helper.spark_running', return_value=True)
     def test_inbox_error_preserves_the_calendar(self, running):
-        with mock.patch('helper.run_cli', side_effect=[('ok', calendar_output(event())), ('ok', 'bad mail')]):
+        with mock.patch('helper.run_cli', side_effect=[('ok', 'bad mail'), ('ok', calendar_output(event()))]):
             result = overview(now=datetime(2026, 10, 6, 12))
         self.assertEqual(result['emails'], [])
         self.assertEqual(len(result['events']), 1)
@@ -181,24 +188,50 @@ class SnapshotTests(unittest.TestCase):
     @mock.patch('helper.run_cli')
     def test_closed_spark_skips_cli_reads(self, cli, running):
         result = overview()
-        self.assertEqual(result['status'], 'Spark is closed')
-        self.assertEqual(result['events_status'], 'Spark is closed')
+        self.assertEqual(result['status'], 'closed')
+        self.assertEqual(result['events_status'], 'closed')
         cli.assert_not_called()
 
 
-class OpenEmailTests(unittest.TestCase):
-    THREAD = 'Thread summary\nLink: https://sparkmailapp.com/dpl/bl?token=abc123\n'
+    @mock.patch('helper.spark_running', return_value=True)
+    @mock.patch('helper.run_cli', return_value=('ok', email_output()))
+    def test_paging_skips_calendar(self, cli, running):
+        result = overview(page=2, mail_only=True)
+        self.assertNotIn('events', result)
+        self.assertTrue(result['has_more'])
+        cli.assert_called_once()
 
+    @mock.patch('helper.spark_running', return_value=True)
+    @mock.patch('helper.run_cli', return_value=('error', ''))
+    def test_access_failure_clears_both_sections_on_page_change(self, cli, running):
+        result = overview(mail_only=True)
+        self.assertEqual(result['status'], 'error')
+        self.assertEqual(result['events'], [])
+        self.assertEqual(result['events_status'], 'error')
+
+
+class OpenEmailTests(unittest.TestCase):
+    THREAD = json.dumps({'link': 'https://sparkmailapp.com/dpl/bl?example=1'})
+
+    @mock.patch('helper.time.sleep')
     @mock.patch('helper.spark_window', return_value=None)
-    @mock.patch('helper.subprocess.run')
+    @mock.patch('helper.forward_desktop')
     @mock.patch('helper.run_cli', return_value=('ok', THREAD))
-    def test_forwards_the_thread_link(self, run_cli, run, window):
-        run.return_value.returncode = 0
-        open_email('14625')
-        run_cli.assert_called_once_with('thread', '14625')
-        command = run.call_args.args[0]
-        self.assertIn('--win-open-url', command)
-        self.assertTrue(command[-1].startswith('https://sparkmailapp.com/dpl/bl?'))
+    def test_missing_window_fails_after_forward(self, cli, forward, window, sleep):
+        with self.assertRaises(subprocess.SubprocessError):
+            open_email('14625')
+        cli.assert_called_once_with('thread', '14625', '--json')
+        forward.assert_called_once_with('--win-open-url', json.loads(self.THREAD)['link'])
+
+    @mock.patch('helper.forward_desktop')
+    def test_rejects_body_links_and_invalid_origins(self, forward):
+        for value in [{'messages': [{'body': 'Link: https://sparkmailapp.com/dpl/bl?example=1'}]},
+                      {'link': 'https://sparkmailapp.com@other.test/dpl/bl?x'},
+                      {'link': 'https://sparkmailapp.com/dpl/bl?x\n'},
+                      {'link': 'https://sparkmailapp.com/dpl/bl'}]:
+            with mock.patch('helper.run_cli', return_value=('ok', json.dumps(value))), self.assertRaises(ValueError):
+                open_email('14625')
+        forward.assert_not_called()
 
     @mock.patch('helper.focus_window')
     @mock.patch('helper.spark_window', return_value={'address': '0x123abc', 'workspace': {'name': '1'}})
@@ -219,7 +252,7 @@ class OpenEmailTests(unittest.TestCase):
             open_email('14625')
 
     @mock.patch('helper.subprocess.run')
-    @mock.patch('helper.run_cli', return_value=('ok', 'Link: https://evil.example.test/dpl/bl?token=x\n'))
+    @mock.patch('helper.run_cli', return_value=('ok', json.dumps({'link': 'https://evil.example.test/dpl/bl?x'})))
     def test_rejects_foreign_link(self, run_cli, run):
         with self.assertRaises(ValueError):
             open_email('14625')
@@ -275,6 +308,18 @@ class OpenCalendarTests(unittest.TestCase):
 
 
 class FocusTests(unittest.TestCase):
+    def setUp(self):
+        active = mock.patch('helper.subprocess.check_output', return_value=b'{"address":"0x123abc"}')
+        self.active = active.start()
+        self.addCleanup(active.stop)
+
+    @mock.patch('helper.time.sleep')
+    @mock.patch('helper.subprocess.run')
+    def test_dispatch_without_focus_fails(self, run, sleep):
+        self.active.return_value = b'{}'
+        with self.assertRaises(subprocess.SubprocessError):
+            focus_window('0x123abc')
+
     @mock.patch('helper.subprocess.run')
     def test_focus_uses_current_hyprland_dispatcher(self, run):
         run.return_value.returncode = 0
@@ -296,12 +341,12 @@ class FocusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             focus_window('activewindow; os.exit()')
 
-    @mock.patch('helper.subprocess.check_output', return_value=b'{"id": 6}')
+    @mock.patch('helper.subprocess.check_output', side_effect=[b'{"id": 6}', b'{"address":"0x123abc"}'])
     @mock.patch('helper.subprocess.run')
     def test_background_window_moves_to_active_workspace_before_focus(self, run, check_output):
         run.return_value.returncode = 0
         focus_window('0x123abc', from_background=True)
-        self.assertEqual(check_output.call_args.args[0], ['hyprctl', 'activeworkspace', '-j'])
+        self.assertEqual(check_output.call_args_list[0].args[0], ['hyprctl', 'activeworkspace', '-j'])
         self.assertEqual(run.call_args_list[0].args[0], [
             'hyprctl', 'dispatch',
             'hl.dsp.window.move({ workspace = "6", follow = false, window = "address:0x123abc" })',
@@ -322,14 +367,34 @@ class FocusTests(unittest.TestCase):
         focus.assert_called_once_with('0x123abc', True)
 
 
+class PluginTests(unittest.TestCase):
+    def test_translation_keys_and_placeholders_match(self):
+        catalogs = Path(__file__).parent / 'i18n'
+        english = json.loads((catalogs / 'en.json').read_text())
+        for path in catalogs.glob('*.json'):
+            translated = json.loads(path.read_text())
+            self.assertEqual(english.keys(), translated.keys())
+            for key, label in translated.items():
+                self.assertTrue(label)
+                for argument in ('%1', '%2'):
+                    self.assertEqual(argument in label, argument in english[key])
+
+    def test_mail_text_and_tooltips_use_separate_sources(self):
+        widget = (Path(__file__).parent / 'BarWidget.qml').read_text()
+        self.assertIn('textFormat: Text.PlainText', widget)
+        for line in widget.splitlines():
+            if 'tooltipText:' in line or 'PanelToolTip {' in line:
+                self.assertNotIn('modelData', line)
+
+
 class UpdateTests(unittest.TestCase):
     @mock.patch('helper.update_busy', return_value=True)
     @mock.patch('helper.run_cli')
     def test_update_pauses_mailbox_reads(self, cli, busy):
         result = overview()
         cli.assert_not_called()
-        self.assertEqual(result['status'], 'Spark update in progress')
-        self.assertEqual(result['events_status'], 'Spark update in progress')
+        self.assertEqual(result['status'], 'updating')
+        self.assertEqual(result['events_status'], 'updating')
 
     @mock.patch('helper.subprocess.run')
     def test_terminal_receives_script_as_argument(self, run):

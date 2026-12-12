@@ -115,7 +115,8 @@ python3 "$metadata" verify "$root/app"
 # Unlock the application before the service starts.
 flock -u 9
 service_env=()
-for name in SPARK_CONTAINER SPARK_OVERRIDES SPARK_DEBUG SPARK_DOWNLOADS SPARK_NOTIFY SPARK_CLOSE_TRAY SPARK_IMAGE_BRIDGE; do
+for name in SPARK_CONTAINER SPARK_OVERRIDES SPARK_DEBUG SPARK_DOWNLOADS SPARK_NOTIFY SPARK_CLOSE_TRAY SPARK_IMAGE_BRIDGE \
+            SPARK_NOTIFY_PRIVATE SPARK_SCALE HYPRLAND_INSTANCE_SIGNATURE; do
   if [ "${!name+set}" = set ]; then service_env+=("--setenv=$name=${!name}"); fi
 done
 systemd-run --user --collect "${service_env[@]}" --unit="spark-update-$(date +%s)-$$" \

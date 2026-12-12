@@ -12,66 +12,154 @@ Panel {
   manageIpc: false
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
-  property var emails: []
-  property string status: "Read the inbox..."
-  property var events: []
-  property string eventsLabel: "Today"
-  property string eventsStatus: "Read the calendar..."
-  property var eventStartsMs: []
-  property double clockMs: Date.now()
-  readonly property bool hasPendingMail: emails.length > 0
-  readonly property double nextMeetingMs: {
-    var next = 0
-    var limit = clockMs + 15 * 60000
-    for (var i = 0; i < eventStartsMs.length; i++) {
-      var start = eventStartsMs[i]
-      if (typeof start === "number" && start >= clockMs && start <= limit && (next === 0 || start < next)) next = start
-    }
-    return next
-  }
-  readonly property bool meetingSoon: nextMeetingMs > 0
-  readonly property string iconTooltip: {
-    var text = hasPendingMail ? "Spark · Pending email in inbox" : "Spark · " + status
-    if (meetingSoon) text += " · Meeting in " + Math.ceil((nextMeetingMs - clockMs) / 60000) + " min"
-    return text
-  }
-  readonly property color contentForeground: Commons.Color.popups.text
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+  readonly property var locale: Qt.locale(Commons.I18n.formatLocale)
+  readonly property color ink: Commons.Color.popups.text
+  readonly property color muted: Util.alpha(ink, 0.72)
+  readonly property color accent: Commons.Color.accent
   property string helper: decodeURIComponent(Qt.resolvedUrl("helper.py").toString().replace(/^file:\/\//, ""))
+  property var emails: []
+  property var events: []
+  property string status: "loading"
+  property string eventsStatus: "loading"
+  property string actionError: ""
+  property bool hasPendingMail: false
+  property bool calendarView: false
+  property bool unread: false
+  property bool more: false
+  property int page: 1
+  property int cursor: -1
+  property double clockMs: Date.now()
+  readonly property int staleLimitMs: 5 * 60000
+  property double mailUpdated: 0
+  property double calendarUpdated: 0
+  readonly property double lastUpdate: calendarView ? calendarUpdated : mailUpdated
+  readonly property int age: Math.max(0, Math.floor((clockMs - lastUpdate) / 60000))
+  readonly property var upcoming: {
+    for (const event of events)
+      if (event.start_ms !== null && event.start_ms >= clockMs && event.start_ms <= clockMs + 900000)
+        return event
+    return null
+  }
+  readonly property bool meetingSoon: upcoming !== null
+  readonly property string minutes: meetingSoon ? Commons.I18n.formatNumber(Math.ceil((upcoming.start_ms - clockMs) / 60000)) : ""
+  readonly property string iconTooltip: {
+    const title = hasPendingMail ? strings.t("pending") : status === "ok" || status === "emptyMail" ? strings.t("idle") : strings.t(status)
+    return meetingSoon ? strings.t("meetingTip").arg(title).arg(minutes) : title
+  }
+  readonly property string currentStatus: calendarView ? eventsStatus : status
+  readonly property var rows: calendarView ? events : emails
+  readonly property bool stale: currentStatus === "timeout" && rows.length > 0
+  readonly property bool paging: !calendarView && (page > 1 || more)
 
-  function refresh() {
+  function dayLabel(day, mail) {
+    const now = new Date(clockMs)
+    if (day.toDateString() === now.toDateString())
+      return mail ? timeLabel(day) : strings.t("today")
+    now.setDate(now.getDate() + (mail ? -1 : 1))
+    if (day.toDateString() === now.toDateString())
+      return strings.t(mail ? "yesterday" : "tomorrow")
+    return day.toLocaleDateString(locale, mail ? "d MMM" : "ddd, d MMM")
+  }
+  function timeLabel(day) { return day.toLocaleTimeString(locale, Locale.ShortFormat) }
+  function eventTime(event) {
+    if (event.start_ms === null) return strings.t("allDay")
+    return timeLabel(new Date(event.start_ms)) + " – " + timeLabel(new Date(event.end_ms))
+  }
+  function refresh(mailOnly) {
     if (fetch.running) return
-    fetch.command = ["python3", root.helper, "list"]
+    actionError = ""
+    if (!opened && !mailOnly && (page !== 1 || unread)) resetMail(1, false)
+    fetch.command = ["python3", helper, mailOnly ? "mail" : "list", String(page), unread ? "unread" : "all"]
     fetch.running = true
   }
-  function runUpdate() {
-    if (updateLaunch.running) return
-    updateLaunch.running = true
-    close()
+  function accept(result) {
+    const oldSelection = rows[cursor]
+    status = result.status
+    if (status !== "timeout") {
+      emails = result.emails
+      more = !!result.has_more
+      mailUpdated = (status === "ok" || status === "emptyMail") ? Date.now() : 0
+      if (!mailUpdated || (!unread && page === 1) || emails.length) hasPendingMail = emails.length > 0
+    }
+    if (result.events_status) {
+      eventsStatus = result.events_status
+      if (eventsStatus !== "timeout") {
+        events = result.events
+        calendarUpdated = (eventsStatus === "ok" || eventsStatus === "emptyCalendar") ? Date.now() : 0
+      }
+    }
+    tick()
+    if (oldSelection && (!rows[cursor] || oldSelection.id !== rows[cursor].id || oldSelection.start_ms !== rows[cursor].start_ms))
+      cursor = -1
+  }
+  function resetMail(number, filtered) {
+    page = number
+    unread = filtered
+    mailUpdated = 0
+    emails = []
+    more = false
+    status = "loading"
+    cursor = -1
+    flick.contentY = 0
+  }
+  function loadPage(number, filtered) {
+    if (fetch.running || calendarView) return
+    resetMail(number, filtered)
+    refresh(true)
+  }
+  function setView(showCalendar) {
+    calendarView = showCalendar
+    cursor = -1
+    flick.contentY = 0
+  }
+  function tick() {
+    clockMs = Date.now()
+    if (status === "timeout" && clockMs - mailUpdated > staleLimitMs) {
+      emails = []
+      more = false
+      mailUpdated = 0
+      hasPendingMail = false
+    }
+    if (eventsStatus === "timeout" && clockMs - calendarUpdated > staleLimitMs) {
+      events = []
+      calendarUpdated = 0
+    }
   }
   function open() {
     controller.show()
-    refresh()
+    setView(false)
+    tick()
+    if (clockMs - Math.min(mailUpdated, calendarUpdated) > 15000 || status === "timeout" || eventsStatus === "timeout")
+      refresh(false)
   }
-  function openSpark() {
-    if (!launch.running) launch.running = true
+  function move(dx, dy) {
+    if (dx) { setView(dx > 0); return }
+    if (!rows.length) return
+    cursor = Math.max(0, Math.min(rows.length - 1, cursor + dy))
+    const row = entries.itemAt(cursor)
+    if (!row) return
+    if (row.y < flick.contentY) flick.contentY = row.y
+    if (row.y + row.height > flick.contentY + flick.height)
+      flick.contentY = row.y + row.height - flick.height
+  }
+  function run(action, id) {
+    if (launch.running) return
+    launch.command = ["python3", helper, action].concat(id ? [id] : [])
+    launch.running = true
     close()
   }
-  function openMessage(id) {
-    if (openEmail.running) return
-    openEmail.command = ["python3", root.helper, "open-email", id]
-    openEmail.running = true
-    close()
+  function activate(index) {
+    if (index < 0 || !rows[index]) run("open")
+    else if (calendarView) run("open-calendar")
+    else run("open-email", rows[index].id)
   }
-  function openCalendar() {
-    if (!calendar.running) calendar.running = true
-    close()
-  }
-
   Process {
-    id: updateLaunch
-    command: ["python3", root.helper, "update"]
+    id: launch
     onExited: function(code) {
-      if (code !== 0) { root.status = "Cannot open the update terminal"; root.controller.show() }
+      if (code === 0) return
+      root.actionError = ({"open": "openError", "open-email": "threadError", "open-calendar": "calendarError", "update": "updateError"})[command[2]]
+      root.controller.show()
     }
   }
   Process {
@@ -79,67 +167,28 @@ Panel {
     stdout: StdioCollector {
       onStreamFinished: {
         try {
-          var result = JSON.parse(text)
-          root.emails = result.emails
-          root.status = result.status
-          root.events = result.events || []
-          root.eventsLabel = result.events_label || "Today"
-          root.eventsStatus = result.events_status || "Cannot read the Spark calendar"
-          root.eventStartsMs = result.event_starts_ms || []
-          root.clockMs = Date.now()
+          const result = JSON.parse(text)
+          if (!Array.isArray(result.emails) || (result.events_status && !Array.isArray(result.events))) throw Error()
+          root.accept(result)
         } catch (error) {
-          root.emails = []
-          root.status = "Cannot read the Spark inbox"
-          root.events = []
-          root.eventsStatus = "Cannot read the Spark calendar"
-          root.eventStartsMs = []
+          root.accept({emails: [], events: [], status: "invalidMail", events_status: "invalidCalendar"})
         }
       }
     }
   }
-  Process {
-    id: launch
-    command: ["python3", root.helper, "open"]
-    onExited: function(code) {
-      if (code !== 0) { root.status = "Cannot open Spark"; root.controller.show() }
-    }
-  }
-  Process {
-    id: openEmail
-    onExited: function(code) {
-      if (code !== 0) { root.status = "Cannot open the email"; root.controller.show() }
-    }
-  }
-  Process {
-    id: calendar
-    command: ["python3", root.helper, "open-calendar"]
-    onExited: function(code) {
-      if (code !== 0) { root.status = "Cannot open the Spark calendar"; root.controller.show() }
-    }
-  }
-  Timer {
-    interval: 60000
-    running: true
-    repeat: true
-    triggeredOnStart: true
-    onTriggered: root.refresh()
-  }
-  Timer {
-    interval: 15000
-    running: true
-    repeat: true
-    onTriggered: root.clockMs = Date.now()
-  }
+  Timer { interval: 60000; running: true; repeat: true; triggeredOnStart: true; onTriggered: root.refresh(false) }
+  Timer { interval: 15000; running: root.opened || root.events.length > 0 || root.status === "timeout"; repeat: true; onTriggered: root.tick() }
+
   BarIconButton {
     id: button
     anchors.fill: parent
     bar: root.bar
     text: "󰇮"
     active: root.hasPendingMail
-    activeColor: Commons.Color.accent
+    activeColor: root.accent
     tooltipText: root.iconTooltip
     onPressed: function(b) {
-      if (b === Qt.MiddleButton) root.openSpark()
+      if (b === Qt.MiddleButton) root.run("open")
       else root.toggle()
     }
     Rectangle {
@@ -162,122 +211,26 @@ Panel {
       }
     }
   }
-  component EntryCard: Rectangle {
-    id: card
-    required property string titleText
-    required property string detailText
-    required property string metadataText
-    required property string iconText
-    required property string tooltipText
-    property color foreground: Commons.Color.popups.text
-    signal activated()
 
-    implicitHeight: Math.max(Style.space(60), labels.implicitHeight + Style.space(24))
-    height: implicitHeight
-    radius: Style.cornerRadius
-    color: hover.pressed ? Style.pressedFillFor(foreground, Commons.Color.accent)
-      : hover.containsMouse ? Style.hoverFillFor(foreground, Commons.Color.accent)
-      : Util.alpha(foreground, 0.035)
-    border.width: Style.spacing.hairline
-    border.color: Util.alpha(hover.containsMouse ? Commons.Color.accent : foreground, hover.containsMouse ? 0.3 : 0.08)
-
-    Rectangle {
-      id: icon
-      anchors.left: parent.left
-      anchors.leftMargin: Style.spacing.rowPaddingX
-      anchors.verticalCenter: parent.verticalCenter
-      width: Style.space(32)
-      height: width
-      radius: Style.cornerRadius
-      color: Util.alpha(Commons.Color.accent, 0.08)
-      Text {
-        anchors.centerIn: parent
-        text: card.iconText
-        textFormat: Text.PlainText
-        color: Commons.Color.accent
-        font.family: Style.font.family
-        font.pixelSize: Style.font.icon
-      }
-    }
-    Column {
-      id: labels
-      anchors.left: icon.right
-      anchors.leftMargin: Style.space(12)
-      anchors.right: metadata.left
-      anchors.rightMargin: Style.space(12)
-      anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(4)
-      Text {
-        width: parent.width
-        text: card.titleText
-        textFormat: Text.PlainText
-        elide: Text.ElideRight
-        color: card.foreground
-        font.pixelSize: Style.font.body
-        font.weight: Font.DemiBold
-      }
-      Text {
-        width: parent.width
-        text: card.detailText
-        visible: text.length > 0
-        textFormat: Text.PlainText
-        elide: Text.ElideRight
-        color: Util.alpha(card.foreground, 0.72)
-        font.pixelSize: Style.font.bodySmall
-      }
-    }
-    Text {
-      id: metadata
-      anchors.right: parent.right
-      anchors.rightMargin: Style.spacing.rowPaddingX
-      anchors.verticalCenter: parent.verticalCenter
-      width: Math.min(implicitWidth, card.width * 0.25)
-      text: card.metadataText
-      textFormat: Text.PlainText
-      horizontalAlignment: Text.AlignRight
-      elide: Text.ElideRight
-      color: Util.alpha(card.foreground, 0.68)
-      font.pixelSize: Style.font.caption
-      lineHeight: 1.3
-    }
-    MouseArea {
-      id: hover
-      anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onClicked: card.activated()
-    }
-    PanelToolTip {
-      visible: hover.containsMouse
-      text: card.tooltipText
-    }
+  component Label: Text {
+    textFormat: Text.PlainText
+    color: root.ink
+    font.pixelSize: Style.font.body
+    elide: Text.ElideRight
+    maximumLineCount: 1
   }
-
-  component SectionHeader: Item {
-    id: section
-    required property string label
-    required property string detail
-    property color foreground: Commons.Color.popups.text
-    implicitHeight: heading.implicitHeight + Style.space(8)
-    height: implicitHeight
-    Text {
-      id: heading
-      anchors.left: parent.left
-      anchors.verticalCenter: parent.verticalCenter
-      text: section.label
-      textFormat: Text.PlainText
-      color: section.foreground
-      font.pixelSize: Style.font.bodySmall
-      font.weight: Font.DemiBold
-    }
-    Text {
-      anchors.right: parent.right
-      anchors.verticalCenter: parent.verticalCenter
-      text: section.detail
-      textFormat: Text.PlainText
-      color: Util.alpha(section.foreground, 0.62)
-      font.pixelSize: Style.font.caption
-    }
+  component Action: Button {
+    foreground: root.accent
+    fontFamily: headerTitle.font.family
+    fontSize: Style.font.bodySmall
+    iconSize: Style.font.bodySmall
+    horizontalPadding: Style.space(7)
+    verticalPadding: Style.space(5)
+  }
+  component Line: Rectangle {
+    width: parent.width
+    height: Style.spacing.hairline
+    color: Util.alpha(root.ink, 0.14)
   }
 
   KeyboardPanel {
@@ -287,163 +240,358 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keys
-    contentWidth: popup.fittedContentWidth(Style.space(520))
-    contentHeight: popup.fittedContentHeight(header.height + Style.space(16) + content.implicitHeight, popup.screenH * 0.8)
+    contentWidth: popup.fittedContentWidth(Style.space(496))
+    contentHeight: popup.fittedContentHeight(top.height + content.implicitHeight + footer.height, popup.screenH * 0.8)
 
     PanelKeyCatcher {
       id: keys
       anchors.fill: parent
       onCloseRequested: root.close()
-      onReturnRequested: root.openSpark()
+      onMoveRequested: function(dx, dy) { root.move(dx, dy) }
+      onActivateRequested: root.activate(root.cursor)
       onTabRequested: function(direction) { root.switchPanel(direction) }
-      Item {
-        id: header
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        height: Math.max(heading.implicitHeight, headerActions.height) + Style.space(8)
-        Column {
-          id: heading
-          anchors.left: parent.left
-          anchors.right: headerActions.left
-          anchors.rightMargin: Style.space(16)
-          anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(4)
-          Text {
+      onTextKey: function(t) {
+        if (t === "r") root.refresh(false)
+        if (t === "u" && !root.calendarView) root.loadPage(1, !root.unread)
+        if (!root.calendarView && t === "]" && root.more) root.loadPage(root.page + 1, root.unread)
+        if (!root.calendarView && t === "[" && root.page > 1) root.loadPage(root.page - 1, root.unread)
+      }
+      Column {
+        id: top
+        width: parent.width
+        Item {
+          width: parent.width
+          height: Style.space(41)
+          Label {
+            id: logo
+            anchors.verticalCenter: titleRow.verticalCenter
+            text: "󰇮"
+            font.family: Style.font.family
+            font.pixelSize: Style.font.heading
+            color: root.accent
+          }
+          Label {
             id: headerTitle
-            width: parent.width
+            anchors.left: logo.right
+            anchors.leftMargin: Style.space(9)
+            anchors.verticalCenter: titleRow.verticalCenter
             text: "Spark"
-            textFormat: Text.PlainText
-            color: root.contentForeground
             font.pixelSize: Style.font.heading
             font.weight: Font.DemiBold
           }
-          Text {
-            width: parent.width
-            text: "Mail & calendar"
-            textFormat: Text.PlainText
-            color: Util.alpha(root.contentForeground, 0.62)
-            font.pixelSize: Style.font.caption
+          Row {
+            id: titleRow
+            anchors.right: parent.right
+            spacing: Style.space(6)
+            Action {
+              id: updateAction
+              anchors.verticalCenter: parent.verticalCenter
+              iconText: "\uf021"
+              text: top.width > Style.space(360) ? strings.t("update") : ""
+              foreground: root.muted
+              tooltipText: strings.t("updateTip")
+              enabled: !launch.running
+              onClicked: root.run("update")
+            }
+            Action {
+              text: strings.t("open")
+              bordered: true
+              onClicked: root.run("open")
+            }
           }
         }
-        Row {
-          id: headerActions
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(8)
-          Button {
-            id: updateAction
-            anchors.verticalCenter: parent.verticalCenter
-            iconText: "\uf021"
-            iconSize: Style.font.bodySmall
-            horizontalPadding: Style.space(8)
-            tooltipText: "Check for updates and update Spark"
-            foreground: Commons.Color.accent
-            enabled: !updateLaunch.running
-            onClicked: root.runUpdate()
+        Item {
+          width: parent.width
+          height: Style.space(38)
+          Line { anchors.bottom: parent.bottom }
+          Row {
+            id: tabs
+            spacing: Style.space(10)
+            Repeater {
+              model: ["mail", "calendar"]
+              Action {
+                required property string modelData
+                readonly property bool current: root.calendarView === (modelData === "calendar")
+                text: strings.t(modelData)
+                foreground: current ? root.accent : root.muted
+                onClicked: root.setView(modelData === "calendar")
+                Rectangle {
+                  anchors.top: parent.bottom
+                  width: parent.width
+                  height: Style.space(2)
+                  color: root.accent
+                  visible: parent.current
+                }
+              }
+            }
           }
-          Button {
-            id: openButton
-            text: "Open Spark ↗"
-            foreground: Commons.Color.accent
-            fontFamily: headerTitle.font.family
-            fontSize: Style.font.bodySmall
-            bordered: true
-            onClicked: root.openSpark()
+          Action {
+            anchors.right: parent.right
+            visible: !root.calendarView && root.status !== "closed"
+            enabled: !fetch.running
+            foreground: root.unread ? root.accent : root.muted
+            selected: root.unread
+            iconText: "󰈲"
+            text: top.width > Style.space(330) ? strings.t("unread") : ""
+            tooltipText: strings.t("unread")
+            onClicked: root.loadPage(1, !root.unread)
           }
+        }
+        Label {
+          width: parent.width
+          visible: !!root.actionError || root.stale
+          text: strings.t(root.actionError || "stale")
+          color: Commons.Color.warning
+          font.pixelSize: Style.font.bodySmall
+          topPadding: Style.space(8)
+          bottomPadding: Style.space(4)
+          wrapMode: Text.Wrap
+          maximumLineCount: 3
         }
       }
       Flickable {
         id: flick
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: header.bottom
-        anchors.topMargin: Style.space(16)
-        anchors.bottom: parent.bottom
+        anchors.top: top.bottom
+        anchors.bottom: footer.top
         contentWidth: width
         contentHeight: content.implicitHeight
         interactive: contentHeight > height
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         Controls.ScrollBar.vertical: Controls.ScrollBar {
-          id: scrollBar
-          policy: Controls.ScrollBar.AsNeeded
           visible: flick.interactive
-          width: Style.space(3)
-          padding: 0
-          contentItem: Rectangle {
-            implicitWidth: Style.space(3)
-            radius: width / 2
-            color: Util.alpha(root.contentForeground, scrollBar.pressed ? 0.6 : 0.28)
-          }
+          width: Style.space(4)
+          contentItem: Rectangle { color: Util.alpha(root.ink, 0.32) }
           background: Item {}
         }
         Column {
           id: content
-          width: flick.width - (scrollBar.visible ? Style.space(10) : 0)
-          spacing: Style.spacing.rowGap
-          SectionHeader {
-            width: parent.width
-            label: "Inbox"
-            detail: root.emails.length ? root.emails.length + " shown" : ""
-          }
-          Text {
-            visible: root.emails.length === 0 || root.status !== "Inbox"
-            width: parent.width
-            text: fetch.running && root.emails.length === 0 ? "Read the inbox..." : root.status
-            textFormat: Text.PlainText
-            color: Util.alpha(root.contentForeground, 0.72)
-            font.pixelSize: Style.font.bodySmall
-            wrapMode: Text.Wrap
-            padding: Style.spacing.rowPaddingX
-          }
-          Repeater {
-            model: root.emails
-            EntryCard {
-              required property var modelData
-              width: content.width
-              titleText: modelData.sender
-              detailText: modelData.subject || "(No subject)"
-              metadataText: modelData.date.replace(" ", "\n")
-              iconText: "󰇮"
-              tooltipText: "Open email in Spark"
-              foreground: root.contentForeground
-              onActivated: root.openMessage(modelData.id)
-            }
-          }
+          width: flick.width - (flick.interactive ? Style.space(10) : 0)
           Item {
+            visible: !root.calendarView && root.meetingSoon && root.eventsStatus === "ok"
             width: parent.width
-            height: Style.space(8)
-          }
-          SectionHeader {
-            width: parent.width
-            label: "Calendar"
-            detail: root.eventsLabel
-          }
-          Text {
-            visible: root.events.length === 0
-            width: parent.width
-            text: fetch.running ? "Read the calendar..." : root.eventsStatus
-            textFormat: Text.PlainText
-            color: Util.alpha(root.contentForeground, 0.72)
-            font.pixelSize: Style.font.bodySmall
-            wrapMode: Text.Wrap
-            padding: Style.spacing.rowPaddingX
-          }
-          Repeater {
-            model: root.events
-            EntryCard {
-              required property var modelData
-              width: content.width
-              titleText: modelData.title
-              detailText: modelData.location || ""
-              metadataText: modelData.time
-              iconText: "󰃭"
-              tooltipText: "Open calendar in Spark"
-              foreground: root.contentForeground
-              onActivated: root.openCalendar()
+            height: Style.space(76)
+            Rectangle {
+              anchors.fill: parent
+              anchors.topMargin: Style.space(10)
+              anchors.bottomMargin: Style.space(5)
+              color: Util.alpha(Commons.Color.warning, meetingMouse.containsMouse ? 0.15 : 0.07)
+              Rectangle { width: Style.space(3); height: parent.height; color: Commons.Color.warning }
+              Label {
+                id: meetingIcon
+                anchors.left: parent.left
+                anchors.leftMargin: Style.space(14)
+                anchors.verticalCenter: parent.verticalCenter
+                text: "󰃭"
+                font.family: Style.font.family
+                font.pixelSize: Style.font.icon
+                color: Commons.Color.warning
+              }
+              Column {
+                anchors.left: meetingIcon.right
+                anchors.leftMargin: Style.space(12)
+                anchors.right: countdown.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(3)
+                Label {
+                  width: parent.width
+                  font.weight: Font.DemiBold
+                  text: root.upcoming ? root.upcoming.title || strings.t("untitled") : ""
+                }
+                Label {
+                  width: parent.width
+                  color: root.muted
+                  font.pixelSize: Style.font.bodySmall
+                  text: root.upcoming ? root.eventTime(root.upcoming) + (root.upcoming.location ? " · " + root.upcoming.location : root.upcoming.online ? " · " + strings.t("online") : "") : ""
+                }
+              }
+              Label {
+                id: countdown
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(12)
+                anchors.verticalCenter: parent.verticalCenter
+                color: Commons.Color.warning
+                text: strings.t("soon").arg(root.minutes)
+                font.pixelSize: Style.font.bodySmall
+                font.weight: Font.DemiBold
+              }
+              MouseArea {
+                id: meetingMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.setView(true)
+              }
+              PanelToolTip { visible: meetingMouse.containsMouse; text: strings.t("showCalendar") }
             }
           }
+          Label {
+            width: parent.width
+            visible: !root.rows.length
+            text: strings.t(root.currentStatus === "emptyMail" && root.page > 1 ? "emptyPage" :
+                            root.currentStatus === "emptyMail" && root.unread ? "emptyUnread" : root.currentStatus)
+            horizontalAlignment: Text.AlignHCenter
+            color: root.muted
+            wrapMode: Text.Wrap
+            maximumLineCount: 4
+            padding: Style.space(24)
+          }
+          Repeater {
+            id: entries
+            model: root.rows
+            Column {
+              id: entry
+              required property int index
+              required property var modelData
+              readonly property bool event: modelData.day !== undefined
+              readonly property bool soon: event && root.meetingSoon && modelData.start_ms === root.upcoming.start_ms
+              width: content.width
+              Label {
+                width: parent.width
+                visible: entry.event && (!entry.index || root.events[entry.index - 1]?.day !== entry.modelData.day)
+                text: entry.event ? root.dayLabel(new Date(entry.modelData.day + "T12:00:00"), false) : ""
+                topPadding: Style.space(12)
+                bottomPadding: Style.space(3)
+                color: root.accent
+                font.weight: Font.DemiBold
+                font.pixelSize: Style.font.bodySmall
+              }
+              Rectangle {
+                width: parent.width
+                height: Math.max(Style.space(58), labels.implicitHeight + Style.space(16))
+                color: hover.pressed ? Style.pressedFillFor(root.ink, root.accent)
+                     : hover.containsMouse || root.cursor === entry.index ? Style.hoverFillFor(root.ink, root.accent)
+                     : "transparent"
+                Rectangle {
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(5)
+                  anchors.verticalCenter: parent.verticalCenter
+                  visible: !entry.event && !!entry.modelData.unread
+                  width: Style.space(7)
+                  height: width
+                  radius: width / 2
+                  color: root.accent
+                }
+                Label {
+                  id: times
+                  visible: entry.event
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(5)
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: Style.space(72)
+                  maximumLineCount: 2
+                  lineHeight: 1.26
+                  font.pixelSize: Style.font.bodySmall
+                  color: entry.soon ? Commons.Color.warning : root.muted
+                  text: entry.event ? root.eventTime(entry.modelData).replace(" – ", "\n") : ""
+                }
+                Rectangle {
+                  anchors.left: times.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  visible: entry.event
+                  width: Style.space(2)
+                  height: parent.height - Style.space(20)
+                  color: entry.soon ? Commons.Color.warning : Util.alpha(root.ink, 0.24)
+                }
+                Column {
+                  id: labels
+                  anchors.left: parent.left
+                  anchors.leftMargin: entry.event ? Style.space(90) : Style.space(23)
+                  anchors.right: metadata.left
+                  anchors.rightMargin: Style.space(10)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(3)
+                  Label {
+                    width: parent.width
+                    font.weight: entry.event || entry.modelData.unread ? Font.DemiBold : Font.Normal
+                    text: entry.event ? entry.modelData.title || strings.t("untitled") : entry.modelData.sender || strings.t("unknown")
+                  }
+                  Label {
+                    width: parent.width
+                    visible: !!text
+                    font.pixelSize: Style.font.bodySmall
+                    color: root.muted
+                    text: entry.event ? entry.modelData.location || (entry.modelData.online ? strings.t("online") : "") : entry.modelData.subject || strings.t("noSubject")
+                  }
+                }
+                Label {
+                  id: metadata
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.space(6)
+                  anchors.top: labels.top
+                  width: Math.min(implicitWidth, parent.width * 0.28)
+                  font.pixelSize: Style.font.caption
+                  color: entry.soon ? Commons.Color.warning : entry.modelData.unread ? root.accent : root.muted
+                  text: entry.event ? (entry.soon ? strings.t("soon").arg(root.minutes) : "") :
+                        root.dayLabel(new Date(entry.modelData.date_ms), true)
+                }
+                Line { anchors.bottom: parent.bottom; visible: entry.index < root.rows.length - 1 }
+                MouseArea {
+                  id: hover
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.activate(entry.index)
+                }
+                PanelToolTip { visible: hover.containsMouse; text: strings.t(entry.event ? "openCalendar" : "openMail") }
+              }
+            }
+          }
+        }
+      }
+      Item {
+        id: footer
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        height: Style.space(40)
+        Line {}
+        Label {
+          anchors.left: parent.left
+          anchors.right: pager.visible ? pager.left : reload.left
+          anchors.verticalCenter: parent.verticalCenter
+          color: root.muted
+          font.pixelSize: Style.font.caption
+          text: fetch.running ? strings.t("loading") : !root.lastUpdate ? "" :
+                root.age ? strings.t("age").arg(Commons.I18n.formatNumber(root.age)) : strings.t("fresh")
+        }
+        Label {
+          anchors.centerIn: parent
+          visible: !root.paging && parent.width > Style.space(435)
+          color: root.muted
+          text: strings.t("keys")
+          font.pixelSize: Style.font.caption
+        }
+        Row {
+          id: pager
+          anchors.centerIn: parent
+          visible: root.paging
+          Action {
+            iconText: "‹"
+            tooltipText: strings.t("prev")
+            enabled: root.page > 1 && !fetch.running
+            onClicked: root.loadPage(root.page - 1, root.unread)
+          }
+          Label { anchors.verticalCenter: parent.verticalCenter; text: Commons.I18n.formatNumber(root.page) }
+          Action {
+            iconText: "›"
+            tooltipText: strings.t("next")
+            enabled: root.more && !fetch.running
+            onClicked: root.loadPage(root.page + 1, root.unread)
+          }
+        }
+        Action {
+          id: reload
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          foreground: root.muted
+          iconText: "󰑐"
+          text: strings.t(root.currentStatus === "timeout" ? "retry" : "refresh")
+          enabled: !fetch.running
+          onClicked: root.refresh(false)
         }
       }
     }

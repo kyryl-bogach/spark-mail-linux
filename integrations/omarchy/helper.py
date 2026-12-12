@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Read the Spark inbox without persistent email data."""
-import json
 import fcntl
+import json
 import os
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 import re
 import signal
@@ -13,6 +13,8 @@ import time
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
+PAGE_SIZE = 5
+MAX_EVENTS = 200
 
 
 def update_busy():
@@ -38,19 +40,20 @@ def spark_running():
     for path in Path('/proc').glob('[0-9]*/cmdline'):
         try:
             command = path.read_bytes().split(b'\0')
-            if not any(arg.lower().endswith(b'spark desktop.exe') for arg in command):
+            if (command[0].replace(b'\\', b'/').split(b'/')[-1].lower() != b'spark desktop.exe'
+                    or any(arg.startswith(b'--type=') for arg in command)):
                 continue
             environment = (path.parent / 'environ').read_bytes().split(b'\0')
             if os.fsencode('SPARK_ROOT=' + str(ROOT)) in environment:
                 return True
-        except (OSError, PermissionError):
+        except OSError:
             continue
     return False
 
 
 def json_rows(output, key):
     try:
-        rows = json.loads(output)[key]
+        rows = (json.loads(output) if isinstance(output, str) else output)[key]
         if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise ValueError('Unsupported rows')
         return rows
@@ -63,14 +66,18 @@ def parse_emails(output):
     try:
         emails = []
         for row in json_rows(output, 'emails'):
-            if not isinstance(row['id'], int) or isinstance(row['id'], bool) or row['id'] < 1:
+            if type(row['id']) is not int or not 1 <= row['id'] < 2**63:
                 raise ValueError('Unsupported message ID')
             sender = ', '.join(person.get('name') or person['email'] for person in row['from'])
-            emails.append({'id': str(row['id']), 'sender': sender or '(Unknown sender)',
-                           'subject': row.get('subject') or '(No subject)',
-                           'date': datetime.fromisoformat(row['date']).astimezone().strftime('%Y-%m-%d %H:%M')})
+            flags = row.get('flags', [])
+            subject = row.get('subject') or ''
+            if not isinstance(flags, list) or not isinstance(subject, str):
+                raise ValueError('Unsupported email metadata')
+            emails.append({'id': str(row['id']), 'sender': sender[:256], 'subject': subject[:512],
+                           'unread': 'unread' in flags,
+                           'date_ms': int(datetime.fromisoformat(row['date']).timestamp() * 1000)})
         return emails
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
         raise ValueError('Unsupported email output') from None
 
 
@@ -90,8 +97,8 @@ def event_location(row):
                               ('teams.microsoft.com', 'Microsoft Teams'), ('teams.live.com', 'Microsoft Teams')):
             if host == domain or host.endswith('.' + domain):
                 return label
-        return location or 'Online meeting'
-    return location
+        return None
+    return location[:256]
 
 
 def parse_events(output):
@@ -108,7 +115,7 @@ def parse_events(output):
             start = datetime.fromisoformat(row['start'])
             if row['all_day']:
                 day = start.astimezone().date() if start.tzinfo is not None else start.date()
-                start_ms, time_label = None, 'All day'
+                start_ms = end_ms = None
             else:
                 end = datetime.fromisoformat(row['end'])
                 if start.tzinfo is None or end.tzinfo is None:
@@ -116,12 +123,13 @@ def parse_events(output):
                 start, end = start.astimezone(), end.astimezone()
                 day = start.date()
                 start_ms = int(start.timestamp() * 1000)
-                time_label = f'{start:%H:%M} – {end:%H:%M}'
-            events.append({'id': row['id'], 'title': row['title'] or 'Untitled event',
-                           'day': day.isoformat(), 'time': time_label, 'start_ms': start_ms,
-                           'location': event_location(row)})
+                end_ms = int(end.timestamp() * 1000)
+            location = event_location(row)
+            events.append({'title': row['title'][:256], 'day': day.isoformat(),
+                           'online': location is None, 'start_ms': start_ms, 'end_ms': end_ms,
+                           'location': location or ''})
         return sorted(events, key=lambda event: (event['day'], event['start_ms'] or 0))
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
         raise ValueError('Unsupported calendar output') from None
 
 
@@ -138,32 +146,36 @@ def run_cli(*arguments):
             os.killpg(process.pid, signal.SIGKILL)
             process.communicate()
         return 'timeout', ''
-    if process.returncode:
+    if process.returncode or len(output) > 8 * 1024 * 1024:
         return 'error', ''
     return 'ok', output
 
 
-def inbox():
-    if not spark_running():
-        return {'status': 'Spark is closed', 'emails': []}
-    status, output = run_cli('emails', '--json')
-    if status == 'timeout':
-        return {'status': 'Spark did not respond', 'emails': []}
-    if status == 'error':
-        return {'status': 'CLI unavailable. Check Spark CLI access in Settings.', 'emails': []}
+def inbox(page=1, unread=False):
+    args = ['emails', '--json', '--page-size', str(PAGE_SIZE), '--page', str(page)]
+    if unread:
+        args += ['--filter', 'is:unread']
+    status, output = run_cli(*args)
+    if status != 'ok':
+        return {'status': status, 'emails': []}
     try:
-        rows = parse_emails(output)
-    except ValueError:
-        return {'status': 'Cannot read the Spark inbox', 'emails': []}
+        data = json.loads(output)
+        rows = parse_emails(data)
+        more = data.get('page', {}).get('has_more', False)
+        if not isinstance(more, bool) or len(rows) > PAGE_SIZE or (more and not rows):
+            raise ValueError('Unsupported page')
+    except (AttributeError, ValueError):
+        return {'status': 'invalidMail', 'emails': []}
     if not rows:
         status, output = run_cli('accounts', '--json')
-        if status == 'ok':
-            try:
-                if not json_rows(output, 'accounts'):
-                    return {'status': 'No accounts shared. Enable one in Spark AI Agents.', 'emails': []}
-            except ValueError:
-                return {'status': 'Cannot read Spark account access', 'emails': []}
-    return {'status': 'Inbox' if rows else 'Inbox is empty', 'emails': rows}
+        if status != 'ok':
+            return {'status': 'timeout' if status == 'timeout' else 'accountError', 'emails': []}
+        try:
+            if not json_rows(output, 'accounts'):
+                return {'status': 'noAccounts', 'emails': []}
+        except ValueError:
+            return {'status': 'accountError', 'emails': []}
+    return {'status': 'ok' if rows else 'emptyMail', 'emails': rows, 'has_more': more}
 
 
 def read_calendar(now):
@@ -179,37 +191,26 @@ def read_calendar(now):
         return 'invalid', []
 
 
-def calendar_view(status, rows, today):
-    result = {'label': 'Today', 'status': '', 'events': [], 'start_times': []}
-    if status != 'ok':
-        result['status'] = 'Spark did not respond' if status == 'timeout' else 'Cannot read the Spark calendar'
-        return result
-    if not rows:
-        result['status'] = 'No upcoming events'
-        return result
-    first = date.fromisoformat(max(rows[0]['day'], today.isoformat()))
-    result['label'] = ('Today' if first == today else 'Tomorrow' if first == today + timedelta(days=1)
-                       else f'{first:%A, %b} {first.day}')
-    result['events'] = [{'title': row['title'], 'time': row['time'], 'location': row['location']} for row in rows
-                        if max(row['day'], today.isoformat()) == first.isoformat()]
-    result['start_times'] = [row['start_ms'] for row in rows if row['start_ms'] is not None]
-    return result
-
-
-def overview(now=None):
+def overview(now=None, page=1, unread=False, mail_only=False):
     if update_busy():
-        return {'status': 'Spark update in progress', 'emails': [], 'events': [],
-                'events_label': 'Today', 'events_status': 'Spark update in progress',
-                'event_starts_ms': []}
-    now = (now or datetime.now()).astimezone()
-    status, rows = read_calendar(now) if spark_running() else ('closed', [])
-    calendar = calendar_view(status, rows, now.date())
-    mail = inbox()
-    if status == 'closed':
-        calendar['status'] = 'Spark is closed'
-    return {'status': mail['status'], 'emails': mail['emails'],
-            'events_label': calendar['label'], 'events_status': calendar['status'],
-            'events': calendar['events'], 'event_starts_ms': calendar['start_times']}
+        state = 'updating'
+    elif not spark_running():
+        state = 'closed'
+    else:
+        state = None
+    if state:
+        return {'status': state, 'emails': [], 'events_status': state, 'events': []}
+
+    result = inbox(page, unread)
+    if result['status'] in ('noAccounts', 'accountError', 'error'):
+        result.update(events_status=result['status'], events=[])
+    elif not mail_only:
+        status, rows = read_calendar((now or datetime.now()).astimezone())
+        if status == 'ok':
+            result.update(events_status='ok' if rows else 'emptyCalendar', events=rows[:MAX_EVENTS])
+        else:
+            result.update(events_status='timeout' if status == 'timeout' else 'invalidCalendar', events=[])
+    return result
 
 
 def forward_desktop(*arguments):
@@ -223,22 +224,24 @@ def forward_desktop(*arguments):
 
 def open_email(message_id):
     """Open a thread in the running app through its Spark deep link."""
-    if not message_id.isdigit():
+    if not re.fullmatch(r'[1-9][0-9]{0,18}', message_id):
         raise ValueError('Unsupported message ID')
-    status, output = run_cli('thread', message_id)
+    status, output = run_cli('thread', message_id, '--json')
     if status != 'ok':
         raise subprocess.SubprocessError('Spark did not return the thread')
-    match = re.search(r'^Link: (\S+)$', output, re.MULTILINE)
-    if not match:
-        raise ValueError('Unsupported CLI output')
-    url = urlsplit(match.group(1))
-    if (url.scheme, url.hostname, url.path) != ('https', 'sparkmailapp.com', '/dpl/bl'):
+    thread = json.loads(output)
+    link = thread.get('link') if isinstance(thread, dict) else None
+    if not isinstance(link, str) or len(link) > 8192 or not re.fullmatch(
+            r'https://sparkmailapp\.com/dpl/bl\?[^\s#\x00-\x1f]+', link):
         raise ValueError('Unsupported Spark link')
-    forward_desktop('--win-open-url', match.group(1))
-    client = spark_window()
-    if client is not None:
-        focus_window(client['address'],
-                     client.get('workspace', {}).get('name') == 'spark-background')
+    forward_desktop('--win-open-url', link)
+    for _ in range(20):
+        client = spark_window()
+        if client:
+            focus_window(client['address'], client.get('workspace', {}).get('name') == 'spark-background')
+            return
+        time.sleep(0.25)
+    raise subprocess.SubprocessError('Spark window did not appear')
 
 
 def focus_window(address, from_background=False):
@@ -260,11 +263,19 @@ def focus_window(address, from_background=False):
         subprocess.run(['hyprctl', 'dispatch', 'focuswindow', 'address:' + address],
                        check=True, **options)
 
+    for _ in range(10):
+        active = json.loads(subprocess.check_output(['hyprctl', 'activewindow', '-j'], timeout=2))
+        if active.get('address') == address:
+            return
+        time.sleep(0.1)
+    raise subprocess.SubprocessError('Spark did not receive focus')
+
 
 def spark_window():
     clients = json.loads(subprocess.check_output(['hyprctl', 'clients', '-j'], timeout=5))
     for client in clients:
-        if client.get('class', '').lower() != 'spark desktop.exe':
+        if (client.get('class', '').lower() != 'spark desktop.exe' or not client.get('mapped')
+                or client.get('hidden')):
             continue
         try:
             environment = Path('/proc', str(client['pid']), 'environ').read_bytes().split(b'\0')
@@ -309,15 +320,15 @@ if __name__ == '__main__':
             open_calendar()
         elif len(sys.argv) == 3 and sys.argv[1] == 'open-email':
             open_email(sys.argv[2])
-        elif sys.argv[1:] == ['list']:
-            print(json.dumps(overview()))
+        elif sys.argv[1:2] in (['list'], ['mail']):
+            page, mode = sys.argv[2:] or ('1', 'all')
+            if not re.fullmatch(r'[1-9][0-9]{0,5}', page) or mode not in ('all', 'unread'):
+                raise ValueError('Invalid page')
+            print(json.dumps(overview(page=int(page), unread=mode == 'unread', mail_only=sys.argv[1] == 'mail')))
         else:
             sys.exit('usage: helper.py list|open|open-calendar|open-email <id>|update')
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-        if sys.argv[1:2] == ['list']:
-            print(json.dumps({'status': 'Cannot read the Spark inbox', 'emails': [],
-                              'events_label': 'Today',
-                              'events_status': 'Cannot read the Spark calendar', 'events': [],
-                              'event_starts_ms': []}))
+        if sys.argv[1:2] in (['list'], ['mail']):
+            print(json.dumps({'status': 'invalidMail', 'emails': [], 'events_status': 'invalidCalendar', 'events': []}))
         else:
             sys.exit(1)

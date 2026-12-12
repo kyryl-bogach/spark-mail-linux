@@ -307,6 +307,36 @@ DLL Name: sprkiphl.dll
             self.assertEqual(set(archive.iterdir()), before)
 
 
+class DoctorTests(unittest.TestCase):
+    @mock.patch.object(update, 'verify_imports')
+    @mock.patch.object(update, 'owned_processes', return_value=[])
+    @mock.patch.object(update.subprocess, 'check_output')
+    def test_closed_desktop_skips_cli(self, command, processes, imports):
+        with tempfile.TemporaryDirectory() as root, mock.patch('builtins.print'):
+            asar(root)
+            (Path(root) / 'system.reg').touch()
+            self.assertFalse(update.doctor(root, root, root, '/bin/true'))
+            command.assert_not_called()
+
+    @mock.patch.object(update, 'verify_imports')
+    @mock.patch.object(update, 'owned_processes', return_value=[123])
+    @mock.patch.object(Path, 'read_bytes', return_value=b'Spark Desktop.exe')
+    @mock.patch.object(update.subprocess, 'check_output')
+    def test_diagnostics_never_display_cli_data(self, command, read, processes, imports):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE=''):
+            asar(root)
+            (Path(root) / 'system.reg').touch()
+            for version, accounts, expected in [
+                    ('1.4.4', '{"accounts":[{"name":"private"}]}', True),
+                    ('1.4.4', '{"accounts":[]}', False),
+                    ('1.4.4', '{"accounts":[null]}', False),
+                    ('private', 'private', False)]:
+                with self.subTest(expected=expected), mock.patch('builtins.print') as output:
+                    command.side_effect = [version, accounts]
+                    self.assertEqual(update.doctor(root, root, root, '/bin/true'), expected)
+                    self.assertNotIn('private', str(output.call_args_list))
+
+
 class UpdaterShellTests(unittest.TestCase):
     def fixture(self, directory, available=True):
         root = Path(directory)
@@ -352,7 +382,7 @@ class UpdaterShellTests(unittest.TestCase):
         scripts = {
             'curl': '#!/bin/bash\nprintf MZ > "${@: -1}"\n',
             'systemctl': '#!/bin/sh\nexit 0\n',
-            'systemd-run': '#!/bin/sh\nexit 0\n',
+            'systemd-run': '#!/bin/sh\nprintf "%s\\n" "$@" > "$(dirname "$0")/../service-args"\n',
             'sleep': '#!/bin/sh\nexit 0\n',
             'mv': '#!/bin/bash\nif [ "${FAIL_PROMOTE:-}" = 1 ] && [[ "$1" == */archive/update-*/app ]]; then exit 1; fi\nexec /usr/bin/mv "$@"\n',
         }
@@ -386,6 +416,15 @@ class UpdaterShellTests(unittest.TestCase):
             self.assertEqual((root / 'Foundation.original.dll').read_text(), 'new foundation')
             stage = next((root / 'archive').glob('update-*'))
             self.assertEqual((root / 'prune.args').read_text(), f'{root}/archive {backup} {stage} 1')
+
+    def test_restart_passes_display_settings_to_the_launcher(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, env = self.prepared_fixture(directory)
+            result = self.run_script(root, dict(env, SPARK_SCALE='1.25', HYPRLAND_INSTANCE_SIGNATURE='test'))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = (root / 'service-args').read_text().splitlines()
+            self.assertIn('--setenv=SPARK_SCALE=1.25', args)
+            self.assertIn('--setenv=HYPRLAND_INSTANCE_SIGNATURE=test', args)
 
     def test_extraction_failure_stops_before_shutdown(self):
         with tempfile.TemporaryDirectory() as directory:

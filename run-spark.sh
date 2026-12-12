@@ -16,6 +16,8 @@
 #   SPARK_OVERRIDES  WINEDLLOVERRIDES value
 #   SPARK_EXE        Windows executable to run, as a Unix path or a C:\ path
 #   SPARK_CONTAINER  1 for Bubblewrap (default), 0 for direct Wine
+#   SPARK_SCALE      desktop scale: auto (Hyprland), off, or a factor such as 1.6
+#   SPARK_NOTIFY_PRIVATE  1 hides sender and subject in native notifications
 #   SPARK_IMAGE_BRIDGE  0 disables the image clipboard watcher
 #   SPARK_DOWNLOADS  host directory mounted at $HOME/Downloads inside the
 #                    container (default: the XDG download directory); empty disables
@@ -130,6 +132,21 @@ if [ "${SPARK_CONTAINER:-1}" != 0 ] && [ -n "$downloads" ]; then
   downloads_mount=$downloads
 fi
 
+# Editor terminals can make Electron run as Node instead of opening the desktop.
+if [ "$exe" = "$app/Spark Desktop.exe" ]; then unset ELECTRON_RUN_AS_NODE; fi
+
+# Apply the monitor scale only to Spark Desktop. Keep explicit Electron flags.
+scale=${SPARK_SCALE:-auto}
+if [ "$exe" = "$app/Spark Desktop.exe" ] && [ -f "$root/bin/display-scale.py" ]; then
+  for arg in "$@"; do
+    case $arg in --force-device-scale-factor|--force-device-scale-factor=*) scale=off ;; esac
+  done
+  if [ "$scale" != off ] && { [ "$scale" != auto ] || [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; }; then
+    factor=$(python3 "$root/bin/display-scale.py" "$scale")
+    if [ -n "$factor" ]; then set -- "--force-device-scale-factor=$factor" "$@"; fi
+  fi
+fi
+
 # Wine unmaps a visible window that lies outside its screen, for example after a
 # monitor is removed. Spark then ignores a second launch. Move such windows into
 # view before this launch forwards to the running instance.
@@ -169,7 +186,8 @@ cleanup() {
 }
 trap cleanup EXIT
 if [ "${SPARK_NOTIFY:-1}" != 0 ] && { [ -x "$root/bin/mail-notify.py" ] || [ -f "$root/bin/mail-notify.py" ]; }; then
-  SPARK_ROOT=$root SPARK_PREFIX=$prefix python3 "$root/bin/mail-notify.py" &
+  SPARK_ROOT=$root SPARK_PREFIX=$prefix SPARK_NOTIFY_PRIVATE=${SPARK_NOTIFY_PRIVATE:-0} \
+    python3 "$root/bin/mail-notify.py" &
   watcher=$!
 fi
 

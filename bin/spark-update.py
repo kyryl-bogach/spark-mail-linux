@@ -136,7 +136,7 @@ def require_files(app, *names):
 
 
 def verify_imports(app):
-    output = subprocess.check_output(['objdump', '-p', str(Path(app) / CORE / 'Foundation.dll')], text=True)
+    output = subprocess.check_output(['objdump', '-p', str(Path(app) / CORE / 'Foundation.dll')], text=True, stderr=subprocess.DEVNULL)
     for dll, expected in (('sprkenv.dll', {'GetProfilesDirectoryW', 'GetAllUsersProfileDirectoryW'}),
                           ('sprkiphl.dll', {'GetAdaptersAddresses'})):
         blocks = re.findall(r'DLL Name: ([^\n]+)\n(.*?)(?=DLL Name:|The Function Table|$)', output, re.S)
@@ -288,9 +288,76 @@ def prune(archive, backup, stage, keep):
     return removed
 
 
+def doctor(root, app, prefix, wine):
+    """Report only fixed labels, verified versions and check results."""
+    failed = False
+
+    def report(label, ok):
+        nonlocal failed
+        failed |= not ok
+        print(f'{"OK" if ok else "FAIL"}  {label}')
+
+    report('Wine executable', Path(wine).is_file() and os.access(wine, os.X_OK))
+    report('Wine prefix', (Path(prefix) / 'system.reg').is_file())
+    try:
+        version = installed_version(app)
+    except (OSError, ValueError, TypeError, KeyError, struct.error):
+        report('Spark version', False)
+    else:
+        report(f'Spark {version}', True)
+    try:
+        verify_imports(app)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        report('Application files and Foundation imports', False)
+    else:
+        report('Application files and Foundation imports', True)
+
+    running = False
+    for pid in owned_processes(root, prefix):
+        try:
+            if is_main(Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')):
+                running = True
+                break
+        except OSError:
+            continue
+    report('Spark Desktop running in this prefix', running)
+    if not running or failed:
+        print('SKIP  Start a working Spark Desktop before the CLI checks.')
+        return False
+
+    if os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'):
+        try:
+            visible = bool(visible_desktops(root, prefix))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            visible = False
+        report('Visible Spark window with Foundation loaded', visible)
+
+    def cli(*args):
+        try:
+            return subprocess.check_output([str(Path(root) / 'bin/spark'), *args],
+                                           timeout=20, text=True, stderr=subprocess.DEVNULL).strip()
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            return ''
+
+    version = cli('--version')
+    if re.fullmatch(r'\d+\.\d+\.\d+', version):
+        report(f'Spark CLI {version}', True)
+    else:
+        report('Spark CLI version', False)
+    try:
+        accounts = json.loads(cli('accounts', '--json'))['accounts']
+        shared = isinstance(accounts, list) and bool(accounts) and all(isinstance(row, dict) for row in accounts)
+    except (KeyError, TypeError, ValueError):
+        shared = False
+    report('CLI access to a shared account', shared)
+    return not failed
+
+
 def main():
     command, *args = sys.argv[1:]
-    if command == 'check':
+    if command == 'doctor':
+        sys.exit(0 if doctor(*args) else 1)
+    elif command == 'check':
         print(json.dumps(check(args[0])))
     elif command == 'version':
         print(installed_version(args[0]))

@@ -174,13 +174,9 @@ directory and run `./install.sh` again. Accounts and settings live outside
 `app/`, so nothing is lost. The script refuses to overwrite an existing
 `app/`; that guard is what forces the clean re-extraction.
 
-**The launcher exits without a window.** Some terminals export `ELECTRON_RUN_AS_NODE`.
-With this variable set, Spark 3.33.3.141968 exited before it reported its version.
-If your shell sets this variable, clear it for one launch.
-
-```bash
-env -u ELECTRON_RUN_AS_NODE ./run-spark.sh
-```
+**Editor terminals.** Some terminals export `ELECTRON_RUN_AS_NODE`.
+The launcher clears it for Spark Desktop because Spark 3.33.3.141968 otherwise exits before it reports its version.
+If Spark still has no window, run `./doctor.sh` to check the process and window separately.
 
 **GPU process failure.** On one Omarchy host, the first launch failed with
 `GPU process isn't usable. Goodbye.` The same version starts with the default

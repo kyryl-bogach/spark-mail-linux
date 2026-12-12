@@ -11,6 +11,68 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class LauncherTests(unittest.TestCase):
+    def run_with_scale(self, directory, *args, **overrides):
+        root = self.make_root(directory)
+        (root / 'bin/display-scale.py').write_bytes((ROOT / 'bin/display-scale.py').read_bytes())
+        fake_wine = root / 'wine'
+        fake_wine.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        fake_wine.chmod(0o755)
+        hyprctl = root / 'hyprctl'
+        hyprctl.write_text(
+            '#!/bin/sh\n'
+            'case "$*" in\n'
+            '  "getoption xwayland:force_zero_scaling -j") echo "$OPTION" ;;\n'
+            '  "monitors -j") echo "$MONITORS" ;;\n'
+            '  *) exit 1 ;;\n'
+            'esac\n')
+        hyprctl.chmod(0o755)
+        next(root.glob('app/**/Foundation.dll')).with_name('spark.exe').touch()
+        env = dict(os.environ, SPARK_ROOT=str(root), SPARK_WINE=str(fake_wine),
+                   SPARK_CONTAINER='0', SPARK_SCALE='auto', PATH=f'{root}:{os.environ["PATH"]}',
+                   HYPRLAND_INSTANCE_SIGNATURE='test', OPTION='{"bool":true}',
+                   MONITORS='[{"focused":false,"scale":2},{"focused":true,"scale":1.6}]')
+        env.update(overrides)
+        return subprocess.run([ROOT / 'run-spark.sh', *args], env=env, text=True,
+                              capture_output=True, timeout=5)
+
+    def test_desktop_uses_the_focused_monitor_scale_and_preserves_arguments(self):
+        for option in ('{"bool":true}', '{"int":1}'):
+            with self.subTest(option=option), tempfile.TemporaryDirectory() as directory:
+                args = ['--win-open-url', 'readdlespark://example']
+                result = self.run_with_scale(directory, *args, OPTION=option)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines()[1:], ['--force-device-scale-factor=1.6', *args])
+
+    def test_scale_is_optional_and_never_applies_twice(self):
+        for overrides in ({'OPTION': '{"bool":false}'}, {'OPTION': 'unknown'},
+                          {'MONITORS': '[]'}, {'MONITORS': 'invalid'},
+                          {'MONITORS': '[{"focused":true,"scale":1}]'},
+                          {'SPARK_SCALE': 'off'}, {'HYPRLAND_INSTANCE_SIGNATURE': ''},
+                          {'SPARK_CLI': '1'}, {'SPARK_EXE': 'C:\\windows\\system32\\reg.exe'},
+                          {'SPARK_WINESERVER': '1', 'SPARK_UPDATE_CONTROL': '1'}):
+            with self.subTest(overrides=overrides), tempfile.TemporaryDirectory() as directory:
+                if 'SPARK_WINESERVER' in overrides:
+                    (Path(directory) / 'wineserver').symlink_to('wine')
+                result = self.run_with_scale(directory, 'original', **overrides)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines()[-1], 'original')
+                self.assertNotIn('scale-factor', result.stdout)
+
+    def test_explicit_scale_takes_precedence(self):
+        for args, expected in [([], ['--force-device-scale-factor=1.25']),
+                               (['--force-device-scale-factor=2'], ['--force-device-scale-factor=2'])]:
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as directory:
+                result = self.run_with_scale(directory, *args, SPARK_SCALE='1.25')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines()[1:], expected)
+
+    def test_invalid_scale_fails_before_wine(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_with_scale(directory, SPARK_SCALE='nan')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('SPARK_SCALE', result.stderr)
+            self.assertEqual(result.stdout, '')
+
     def test_update_lock_blocks_new_calls_and_releases_cleanly(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = self.make_root(temporary)
@@ -324,6 +386,16 @@ class LauncherTests(unittest.TestCase):
                             self.assertTrue(target.startswith(expected), target)
                         self.assertIn('wine-output', received if 1 in socket_fds else completed.stdout)
                         self.assertIn('wine-error', received if 2 in socket_fds else completed.stderr)
+
+    def test_editor_terminal_does_not_run_desktop_as_node(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = self.make_root(temporary)
+            wine = root / 'wine'
+            wine.write_text('#!/bin/sh\ntest -z "$ELECTRON_RUN_AS_NODE"\n')
+            wine.chmod(0o755)
+            subprocess.run([ROOT / 'run-spark.sh'], check=True, capture_output=True,
+                           env=dict(os.environ, SPARK_ROOT=str(root), SPARK_WINE=str(wine),
+                                    SPARK_CONTAINER='0', ELECTRON_RUN_AS_NODE='1'))
 
     def test_direct_wine_fallback_keeps_launcher_environment(self):
         with tempfile.TemporaryDirectory() as temporary:

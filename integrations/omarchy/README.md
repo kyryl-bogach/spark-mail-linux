@@ -1,54 +1,34 @@
 # Omarchy plugin
 
-This optional plugin shows the output of `bin/spark events` and `bin/spark emails` in an Omarchy popup.
-The event list shows today's remaining calendar events from all shared calendars.
-If no events remain today, the list shows the next day with events.
-The calendar query covers the remaining week and at least the following day.
-The email list includes read and unread emails from the unified inbox.
-The command returns its default first page, currently up to 50 emails.
+The optional Spark plugin adds an inbox and calendar to the Omarchy bar.
+It uses read-only CLI access. English and Spanish follow the shell language.
+Other languages use English. The shell locale controls the date and time format.
 
-The mail icon uses the theme accent when the unified inbox contains pending emails.
-Read emails also count as pending until they leave the inbox.
-The icon has no count badge.
+## Use the popup
 
-A separate calendar badge appears when a timed event starts within 15 minutes.
-The tooltip reports the remaining minutes.
-The badge clears after the event's start time.
+Click the mail icon to open the popup. Middle-click it to focus Spark.
+The accent color indicates mail in the inbox, including mail that you already read.
+A calendar badge appears in the 15 minutes before a timed event.
 
-All-day events do not trigger the calendar badge.
-The plugin converts event timestamps to the local timezone before it groups events by date.
-Date-only all-day events keep their stated date.
-The calendar badge does not change the mail indicator.
+**Inbox** shows five messages per page. A dot marks unread mail.
+**Unread only** asks Spark to filter the full inbox before it selects a page.
+Click a message to open its thread. The helper validates the top-level link from `spark thread --json`.
+It waits for a mapped window and checks that Hyprland focuses it.
 
-The popup shows the inbox above a calendar section.
-Emails and events share one card layout, with an icon, a title, an optional second line, and date or time metadata.
-The header stays visible when the lists scroll.
+**Calendar** groups up to 200 events by local date through the end of the week, including at least tomorrow.
+The list excludes declined events. All-day events do not trigger the badge.
+Click an event to open Spark's calendar. Spark does not select the individual event.
+Click the meeting reminder above the inbox to switch to the calendar tab.
 
-The popup fits its content up to 80% of the screen height, while respecting the bar and screen margins.
-If the content exceeds that limit, the popup scrolls.
-The scroll bar appears only when the content exceeds the viewport.
-
-The calendar section title reads **Today**, **Tomorrow**, or the day of the first day with events.
-Each event card shows the title, time range, and location as plain text.
-Conference links show the provider name when the location contains no other text.
-If an event has no location or conference link, the card hides the second line.
-The tooltip reads **Open calendar in Spark**.
-The popup shows each sender, subject, and date as plain text.
-
-The plugin reads full email metadata through CLI JSON and elides long text only for display.
-
-Click the icon to show the popup. Click an email to open its thread in Spark.
-Click an event to open Spark's calendar. The click does not select the specific event.
-Click **Open Spark** to focus Spark without a specific view.
-If Spark has no window, the helper calls the existing launcher.
-Middle-click the icon to open Spark directly. Press Escape to close the popup.
-
-An email click reads the thread's deep link through the CLI and forwards it to the running app.
-The list command does not return email links, so the helper fetches the link only on click.
-Calendar clicks use Spark's Windows task action, `--dock-task-id=OPEN_CALENDAR_ACTION`, through the existing launcher.
-The URL handler has no calendar action in the inspected Spark 3.31.5 bundle.
-The Windows task action is internal and can change after an update.
-The plugin uses read-only CLI access.
+| Keys | Action |
+| --- | --- |
+| Left and right arrows or `h` and `l` | Switch tabs |
+| Up and down arrows or `k` and `j` | Select a row |
+| Enter or Space | Open the selected row, or focus Spark if no row has focus |
+| `u` | Toggle unread mail in the inbox |
+| `[` and `]` | Go to the previous or next inbox page |
+| `r` | Refresh mail and events |
+| Escape | Close the popup |
 
 ## Install
 
@@ -69,40 +49,28 @@ Run the installer again if you move the repository.
 
 ## Runtime
 
-Spark Desktop must run, and Spark CLI access must permit account reads.
-The plugin refreshes every 60 seconds and when the popup opens.
+Start Spark Desktop and permit account reads in **Settings > AI Agents**.
+Run `./doctor.sh` from the repository root to check the connection.
 
-The calendar indicator checks the cached event times every 15 seconds without another CLI call.
-The indicator checks all returned days, even when the popup shows only the first day.
-Calendar JSON supplies absolute timestamps. The popup displays times in the host's local time.
+The plugin refreshes every minute. It reuses results from the last 15 seconds when you reopen the popup.
+A page or filter change only requests mail. The badge uses cached event times.
+If Spark closes or access fails, the plugin clears the results on the next check.
+After a timeout it can show previous results in memory for up to five minutes.
+The popup labels those results and offers **Retry**.
 
-If Spark is closed, the plugin shows that state without a background launch.
-If CLI access is enabled but no account is shared, the plugin points back to
-Spark's AI Agents settings instead of reporting an empty inbox.
-The events section reports an empty calendar when the query returns no events.
-
-The helper reuses `bin/spark`, its Wine settings, optional Bubblewrap mounts, and notification guard.
-Popup data stays in memory.
-
-The helper suppresses CLI diagnostics.
-One calendar read feeds the popup and bar indicator.
-If a read fails, only the affected section clears.
-
-The plugin requires CLI commands with JSON output and passes checks with CLI 1.4.0.
-
-The open action requires Hyprland.
-It checks the window class and Wine prefix before it focuses a window.
-If Spark waits on the startup workspace, the helper moves it to the active workspace.
-If no window matches, it calls `run-spark.sh` and waits for the new window.
+The plugin reuses `bin/spark` and its Wine environment. It never starts Spark during a background check.
+**Open Spark** starts the desktop if needed. The helper moves the window from the startup workspace when necessary.
+Calendar navigation uses Spark’s internal `--dock-task-id=OPEN_CALENDAR_ACTION` argument, which can change after an update.
 
 ## Spark updates
 
-The popup always shows a small refresh icon beside **Open Spark**.
-Click it to check for updates and install a newer release through the repository updater.
+Click **Update** beside **Open Spark** to check for a newer release and install it.
+On narrow screens only the update icon appears.
+The **Refresh** action at the bottom only reads mail and events.
 The plugin makes no background update checks and does not cache release availability.
 
 The action opens a terminal through `xdg-terminal-exec`.
-The terminal shows progress and waits for Enter before it closes.
+The terminal shows progress and waits for Enter if the update fails.
 If Spark is current, the updater exits without a restart.
 If a newer release exists, the updater backs up the stopped installation and restarts Spark through its existing launcher.
 The plugin pauses mailbox queries during an update.
@@ -117,13 +85,9 @@ python3 -m unittest discover -s integrations/omarchy -p 'test_*.py'
 omarchy plugin validate "$PWD/integrations/omarchy"
 ```
 
-The local checks confirm a live inbox read, a live calendar read, popup activation,
-thread navigation through the deep link, and focus of the existing Spark window.
-The calendar helper passes a live check with Spark 3.31.5 and displays its calendar controls.
-The updated event click still needs a direct check in the popup.
-
-The cold launch path remains unverified.
-Native layout checks use synthetic data to cover long lists, narrow popups, empty states, and the height limit.
+With CLI 1.4.4, live checks confirm the inbox, unread filter, calendar, and thread JSON format.
+The automated tests use sample data for thread navigation and focus failures.
+The preview checks tab navigation, keyboard scrolling, a narrow popup, cache expiry, access loss, and empty states.
 
 ## UI screenshots
 
@@ -135,7 +99,7 @@ python3 integrations/omarchy/preview/render.py
 
 The fixture renders the current widget with sample data.
 Its mock helper cannot invoke Spark or Wine.
-It writes the popup and bar state images to `docs/screenshots/`.
+It writes the inbox, calendar, and bar images to `docs/screenshots/`.
 
 Use `--output /path/to/directory` to save previews elsewhere.
 The fixture keeps its temporary files and diagnostics under the ignored `archive/` directory.

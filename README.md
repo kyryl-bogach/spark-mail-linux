@@ -34,6 +34,27 @@ Mail delivery, the calendar interface, attachments, and notification delivery st
 Spark 3.30.10 and 3.30.11 passed checks for login, inbox, calendar, mail delivery, attachments, and notifications.
 Separate checks confirm host links, clipboard text, image paste, and DOCX, XLSX, and CSV attachments in drafts.
 
+## Display scale
+
+On Hyprland, Spark uses the focused monitor’s scale at startup if Hyprland leaves XWayland windows at 1×.
+For example, a 4K monitor at 160% gives Spark a scale of 1.6.
+If you change the scale or move to another monitor, quit Spark completely and reopen it.
+
+To override the scale, set `SPARK_SCALE=1.25` in `spark.local.env`.
+Use `SPARK_SCALE=off` to leave the choice to Wine and Spark.
+An explicit `--force-device-scale-factor` argument takes precedence.
+
+## Diagnostics and privacy
+
+Run `./doctor.sh` to check the Wine executable, prefix, Spark version, application files, patched imports, and desktop process.
+On Hyprland it also checks the window and Foundation.
+With Spark open, it checks the CLI version and read-only account access without printing account data.
+The command exits with a nonzero status if a check fails.
+
+To hide senders and subjects in native notifications, set `SPARK_NOTIFY_PRIVATE=1` in `spark.local.env`.
+Quit Spark completely and reopen it to restart the watcher.
+This setting leaves the inbox and the Omarchy popup unchanged.
+
 ## Spark CLI
 
 ![Spark CLI command list in a Linux terminal](docs/screenshots/spark-cli.png)
@@ -52,6 +73,15 @@ The wrapper reuses the desktop's Wine environment. Spark Desktop must remain ope
 CLI 1.4.4 passed help, version, and read-only account, folder, inbox, and calendar checks with Spark 3.33.3.141968.
 Triage and send operations remain unverified.
 
+Use these read-only commands to filter the inbox, search across folders, or check your availability.
+The CLI prints private data to your terminal.
+
+```bash
+./bin/spark emails --filter is:unread --page-size 5 --page 1
+./bin/spark search --filter is:starred --page-size 5
+./bin/spark availability --tomorrow
+```
+
 To add `spark` to your PATH, run these commands from the repository root:
 
 ```bash
@@ -65,11 +95,15 @@ See [CLI maintenance](AGENTS.md#spark-cli) for agent skills and update checks.
 ## Omarchy plugin
 
 The optional plugin shows the unified inbox and calendar in the Omarchy bar.
-Click an email to open its thread. Click an event to open Spark's calendar.
+Switch between **Inbox** and **Calendar** with the left and right arrow keys.
+Use **Unread only** to filter mail. Click an email to open its thread.
+Click an event to open Spark's calendar.
 
 The mail icon shows pending emails. A calendar badge appears 15 minutes before an event.
+The inbox also shows the next meeting during those 15 minutes.
 
-<img src="docs/screenshots/omarchy-plugin.png" alt="Spark popup with sample emails and calendar events" width="640">
+<img src="docs/screenshots/omarchy-plugin.png" alt="Spark inbox with sample messages and an upcoming meeting" width="480">
+<img src="docs/screenshots/omarchy-calendar.png" alt="Spark calendar with sample events" width="480">
 
 <img src="docs/screenshots/omarchy-plugin-indicators.png" alt="Four bar states: empty inbox, pending mail, meeting soon, and both" width="600">
 
@@ -91,7 +125,7 @@ Use the repository updater. Spark's internal update button bypasses the compatib
 ```
 
 To check without changes, run `./update-spark.sh --check`.
-You can also click the refresh icon beside **Open Spark** in the Omarchy popup.
+You can also click the refresh icon beside **Open Spark** in the Omarchy popup. **Refresh** only reloads mail and events.
 If Spark is current, the updater exits without a restart.
 
 The updater prepares and validates the new application before it stops Spark.

@@ -16,7 +16,14 @@ ShellRoot {
         return
       }
       captures++
-      if (captures === 2) Qt.quit()
+      if (captures === 2) {
+        popupWidget.previewKeys.moveRequested(1, 0)
+        calendarCheck.start()
+      } else if (captures === 3) {
+        popupWidget.previewPopup.contentWidth = Style.space(312)
+        popupWidget.events = Array(30).fill(popupWidget.events[0])
+        scrollCheck.start()
+      }
     }, Qt.size(Math.round(item.width * 2), Math.round(item.height * 2)))
     if (!accepted) { console.log("CAPTURE_FAILED=" + name); Qt.quit() }
   }
@@ -92,14 +99,13 @@ ShellRoot {
     repeat: true
     onTriggered: {
       if ([popupWidget, empty, pending, meeting, both].some(function(widget) {
-        return widget.status !== "Inbox" || widget.emails.length !== 3 || widget.events.length !== 3
+        return widget.status !== "ok" || widget.emails.length !== 5 || widget.events.length !== 3
       })) return
       stop()
       popupWidget.controller.show()
-      empty.emails = []; empty.status = "Inbox is empty"; empty.eventStartsMs = []
-      pending.eventStartsMs = []
-      meeting.emails = []; meeting.status = "Inbox is empty"; meeting.eventStartsMs = [Date.now() + 5 * 60000]
-      both.eventStartsMs = [Date.now() + 5 * 60000]
+      empty.emails = []; empty.hasPendingMail = false; empty.events = []
+      pending.events = []
+      meeting.emails = []; meeting.hasPendingMail = false
       settle.start()
     }
   }
@@ -114,6 +120,62 @@ ShellRoot {
       }
       capture(popupWidget.previewPopup.previewCard, "omarchy-plugin.png")
       capture(states, "omarchy-plugin-indicators.png")
+    }
+  }
+  function check(condition, name) {
+    if (!condition) {
+      console.log("CAPTURE_FAILED=" + name)
+      Qt.quit()
+    }
+  }
+
+  Timer {
+    id: calendarCheck
+    interval: 400
+    onTriggered: {
+      check(popupWidget.calendarView && popupWidget.previewEntries.count === 3, "calendar-tab")
+      check(popupWidget.previewFlick.height > 0, "calendar-height")
+      capture(popupWidget.previewPopup.previewCard, "omarchy-calendar.png")
+    }
+  }
+  Timer {
+    id: scrollCheck
+    interval: 400
+    onTriggered: {
+      check(popupWidget.previewFlick.interactive, "scroll")
+      check(popupWidget.previewPopup.contentHeight <= popupWidget.previewPopup.screenH * 0.8 + 1, "height")
+      for (let n = 0; n < 30; n++) popupWidget.previewKeys.moveRequested(0, 1)
+      check(popupWidget.cursor === 29 && popupWidget.previewFlick.contentY > 0, "keyboard-scroll")
+      popupWidget.previewKeys.moveRequested(-1, 0)
+      check(!popupWidget.calendarView && popupWidget.cursor === -1, "inbox-tab")
+      popupWidget.accept({status: "timeout", emails: []})
+      check(popupWidget.stale && popupWidget.emails.length === 5, "stale")
+      popupWidget.mailUpdated = Date.now() - 301000
+      popupWidget.accept({status: "timeout", emails: []})
+      check(!popupWidget.emails.length && !popupWidget.hasPendingMail, "expiry")
+      popupWidget.accept({status: "noAccounts", emails: [], events_status: "noAccounts", events: []})
+      check(!popupWidget.events.length && !popupWidget.meetingSoon, "revoked")
+      popupWidget.accept({status: "emptyMail", emails: [], events_status: "emptyCalendar", events: []})
+      emptyCheck.start()
+    }
+  }
+  Timer {
+    id: emptyCheck
+    interval: 400
+    onTriggered: {
+      check(popupWidget.previewFlick.height > 0 && !popupWidget.previewFlick.interactive, "empty")
+      popupWidget.loadPage(1, true)
+      filtered.start()
+    }
+  }
+  Timer {
+    id: filtered
+    interval: 100
+    repeat: true
+    onTriggered: {
+      if (popupWidget.status !== "ok") return
+      check(popupWidget.unread && popupWidget.emails.length === 2, "unread-filter")
+      Qt.quit()
     }
   }
   Timer { interval: 10000; running: true; onTriggered: { console.log("CAPTURE_FAILED=timeout"); Qt.quit() } }

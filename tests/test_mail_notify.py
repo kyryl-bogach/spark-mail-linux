@@ -39,6 +39,14 @@ class MailNotifyTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_private_notification_omits_sender_and_subject_from_command(self):
+        module = mail_notify_module()
+        with mock.patch.dict(module.os.environ, SPARK_NOTIFY_PRIVATE='1'), \
+                mock.patch.object(module.subprocess, 'run') as run:
+            module.notify('Private sender', 'Private subject')
+        self.assertEqual(run.call_args.args[0],
+                         ['notify-send', '-a', 'Spark', '-i', 'mail-unread', '--', 'Spark', 'New mail'])
+
     def test_first_poll_adopts_existing_max_without_notifications(self):
         module = mail_notify_module()
         with mock.patch.object(module, 'notify') as notify:
