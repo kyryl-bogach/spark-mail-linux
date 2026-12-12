@@ -33,6 +33,7 @@ Docker does not replace the host display, Wine prefix, or desktop integration in
 | `bin/register-host-filetypes.sh` | Adds fallback Wine associations for common attachment types. |
 | `bin/clipboard-image-watch.py` | Adds `CF_DIB` to image-only clipboard selections while Spark has focus. |
 | `bin/clipboard-image.c` | Wine helper that converts the clipboard image. `bin/build-wine-helpers.sh` builds it. |
+| `bin/thread-done.c` | Wine helper that invokes the Done button in a verified Spark thread. |
 | `bin/window-rescue.c` | Wine helper that moves off-screen Spark windows back into view. `bin/build-wine-helpers.sh` builds it. |
 | `share/` | Contains desktop integration templates. |
 | `tests/` | Covers desktop registration, OAuth validation, notification polling, the image watcher, the launcher, and the portal helpers. |
@@ -100,7 +101,7 @@ Do not use Spark's update button or run the Windows installer directly.
 
 Use `./update-spark.sh` for routine updates of the repository installation on Hyprland.
 Use `./update-spark.sh --check` for a read-only JSON result.
-The Omarchy popup always exposes the updater through a refresh icon beside **Open Spark**.
+The Omarchy popup shows **Update Spark** beside **Open** only when the updater confirms a newer release.
 The script uses the official Windows appcast for the installer URL and cross-checks the version against the release notes.
 The cross-check ignores the build number, because Readdle can ship a rebuild without an update to the notes.
 The release notes can contain an incorrect DMG link. Never derive a Windows URL from that link.

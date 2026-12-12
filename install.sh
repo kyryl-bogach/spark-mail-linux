@@ -68,9 +68,9 @@ python3 "$root/bin/spark-update.py" extract "$installer" "$app"
 # --- Build, patch, register --------------------------------------------------
 
 OUT_DIR="$app" "$root/shims/build.sh"
-# Image paste and window recovery are optional. Report a failed build and continue.
+# Report a failed build of the optional Wine helpers and continue.
 "$root/bin/build-wine-helpers.sh" ||
-  echo 'warning: image paste and window recovery support were not built.' >&2
+  echo 'warning: some optional Wine helpers failed to build.' >&2
 python3 "$root/shims/patch-foundation.py"
 python3 "$root/shims/patch-iphlpapi.py"
 python3 "$root/shims/realign-exe.py" ||

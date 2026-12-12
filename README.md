@@ -97,7 +97,13 @@ See [CLI maintenance](AGENTS.md#spark-cli) for agent skills and update checks.
 The optional plugin shows the unified inbox and calendar in the Omarchy bar.
 Switch between **Inbox** and **Calendar** with the left and right arrow keys.
 Use **Unread only** to filter mail. Click an email to open its thread.
-Click an event to open Spark's calendar.
+
+Click the checkmark or press `E` to mark the thread as done in Spark Desktop.
+The plugin invokes Spark’s **Done** button without requesting focus. This requires only read access to the CLI.
+If you installed an earlier version, run `./bin/build-wine-helpers.sh` to build the desktop helper.
+
+Click an event or reminder marked **↗** to open its meeting link in your default browser.
+Other events open Spark's calendar.
 
 The mail icon shows pending emails. A calendar badge appears 15 minutes before an event.
 The inbox also shows the next meeting during those 15 minutes.
@@ -125,7 +131,7 @@ Use the repository updater. Spark's internal update button bypasses the compatib
 ```
 
 To check without changes, run `./update-spark.sh --check`.
-You can also click the refresh icon beside **Open Spark** in the Omarchy popup. **Refresh** only reloads mail and events.
+When a newer release is available, the Omarchy popup shows **Update Spark** beside **Open**. **Refresh** only reloads mail and events.
 If Spark is current, the updater exits without a restart.
 
 The updater prepares and validates the new application before it stops Spark.

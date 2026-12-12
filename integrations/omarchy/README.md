@@ -1,7 +1,8 @@
 # Omarchy plugin
 
 The optional Spark plugin adds an inbox and calendar to the Omarchy bar.
-It uses read-only CLI access. English and Spanish follow the shell language.
+The plugin uses read access to the CLI. Spark Desktop handles **Done** through its own interface.
+English and Spanish follow the shell language.
 Other languages use English. The shell locale controls the date and time format.
 
 ## Use the popup
@@ -15,16 +16,37 @@ A calendar badge appears in the 15 minutes before a timed event.
 Click a message to open its thread. The helper validates the top-level link from `spark thread --json`.
 It waits for a mapped window and checks that Hyprland focuses it.
 
+**Done** acts on the open thread. Spark may mark it as read when it opens.
+Click the checkmark or press `E` on a selected message.
+The popup stays open while Spark processes the action.
+The plugin forwards the thread link without moving or focusing the Spark window.
+
+If Spark runs in the tray, the plugin finds its Wine prefix from the running process.
+On systems with a silent `spark-background` workspace rule, the thread opens there.
+If Spark already occupies your current workspace, you can see the thread open.
+
+The Wine helper checks the sender and subject in the thread header before it invokes the toolbar button.
+If two inbox messages have the same subject, the plugin stops.
+If the header, language, or layout differs from the expected one, the helper can fail to find the button.
+
+The plugin reads Spark's local database to confirm that the selected message left the inbox.
+It never writes to the database or retries the click. If confirmation fails, check Spark before you retry.
+
 **Calendar** groups up to 200 events by local date through the end of the week, including at least tomorrow.
 The list excludes declined events. All-day events do not trigger the badge.
-Click an event to open Spark's calendar. Spark does not select the individual event.
-Click the meeting reminder above the inbox to switch to the calendar tab.
+Click an event or inbox reminder marked **↗** to open the meeting in your default browser.
+You can also select the event and press Enter.
+The plugin uses the HTTPS conference link or a standalone HTTPS link in the location.
+It shows the provider or host name and ignores links in notes.
+
+Without a link, an event opens Spark's calendar. The reminder switches to the calendar tab.
 
 | Keys | Action |
 | --- | --- |
 | Left and right arrows or `h` and `l` | Switch tabs |
 | Up and down arrows or `k` and `j` | Select a row |
 | Enter or Space | Open the selected row, or focus Spark if no row has focus |
+| `e` | Open the selected thread in Spark and mark it as done |
 | `u` | Toggle unread mail in the inbox |
 | `[` and `]` | Go to the previous or next inbox page |
 | `r` | Refresh mail and events |
@@ -34,7 +56,10 @@ Click the meeting reminder above the inbox to switch to the calendar tab.
 
 This integration requires Omarchy and Hyprland. The main installer does not install it.
 
-Run this command from the repository root:
+If you installed Spark before the desktop helper was available, run `./bin/build-wine-helpers.sh` from the repository root.
+The helper requires `winegcc` at build time. Other plugin features work without it.
+
+Install the plugin from the repository root.
 
 ```bash
 ./integrations/omarchy/install.sh
@@ -59,15 +84,16 @@ After a timeout it can show previous results in memory for up to five minutes.
 The popup labels those results and offers **Retry**.
 
 The plugin reuses `bin/spark` and its Wine environment. It never starts Spark during a background check.
-**Open Spark** starts the desktop if needed. The helper moves the window from the startup workspace when necessary.
+**Open** starts the desktop if needed. The helper moves the window from the startup workspace when necessary.
 Calendar navigation uses Spark’s internal `--dock-task-id=OPEN_CALENDAR_ACTION` argument, which can change after an update.
 
 ## Spark updates
 
-Click **Update** beside **Open Spark** to check for a newer release and install it.
+When the updater confirms a newer release, click **Update Spark** beside **Open** to install it.
 On narrow screens only the update icon appears.
 The **Refresh** action at the bottom only reads mail and events.
-The plugin makes no background update checks and does not cache release availability.
+The popup checks for releases when it opens. It remembers a current version for six hours.
+After a failed check or a pending update, it checks again on the next open after five minutes.
 
 The action opens a terminal through `xdg-terminal-exec`.
 The terminal shows progress and waits for Enter if the update fails.
@@ -87,7 +113,8 @@ omarchy plugin validate "$PWD/integrations/omarchy"
 
 With CLI 1.4.4, live checks confirm the inbox, unread filter, calendar, and thread JSON format.
 The automated tests use sample data for thread navigation and focus failures.
-The preview checks tab navigation, keyboard scrolling, a narrow popup, cache expiry, access loss, and empty states.
+A live test with Spark 3.33.3.141968 confirmed **Done** on one English, single-message thread.
+The preview uses synthetic data for navigation, layout, cache expiry, access loss, empty states, Done, meeting links, and action failures.
 
 ## UI screenshots
 

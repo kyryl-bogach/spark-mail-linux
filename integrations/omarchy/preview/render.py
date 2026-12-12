@@ -35,7 +35,11 @@ def main():
         else:
             (ui / source.name).symlink_to(source)
     widget = (ROOT / 'integrations/omarchy/BarWidget.qml').read_text()
+    widget = widget.replace('Qt.openUrlExternally(', 'previewOpenLink(')
+    widget = widget.replace('HoverHandler { id: rowHover }', 'HoverHandler { id: rowHover; enabled: false }')
     widget = widget.replace('  manageIpc: false', """  manageIpc: false
+  property string previewLink: ""
+  function previewOpenLink(url) { previewLink = url; return url === "https://meet.example.test/8" }
   property alias previewPopup: popup
   property alias previewUpdateAction: updateAction
   property alias previewFlick: flick

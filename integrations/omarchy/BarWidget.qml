@@ -23,6 +23,10 @@ Panel {
   property string status: "loading"
   property string eventsStatus: "loading"
   property string actionError: ""
+  readonly property bool mailBusy: fetch.running || launch.running
+  readonly property bool canMarkDone: !calendarView && status === "ok" && !mailBusy
+  property bool updateAvailable: false
+  property double nextUpdateCheck: 0
   property bool hasPendingMail: false
   property bool calendarView: false
   property bool unread: false
@@ -66,8 +70,12 @@ Panel {
     if (event.start_ms === null) return strings.t("allDay")
     return timeLabel(new Date(event.start_ms)) + " – " + timeLabel(new Date(event.end_ms))
   }
+  function eventDetails(event) {
+    if (!event.meeting_url) return event.location
+    return event.provider + " ↗" + (event.location ? " · " + event.location : "")
+  }
   function refresh(mailOnly) {
-    if (fetch.running) return
+    if (fetch.running || launch.running) return
     actionError = ""
     if (!opened && !mailOnly && (page !== 1 || unread)) resetMail(1, false)
     fetch.command = ["python3", helper, mailOnly ? "mail" : "list", String(page), unread ? "unread" : "all"]
@@ -76,6 +84,10 @@ Panel {
   function accept(result) {
     const oldSelection = rows[cursor]
     status = result.status
+    if (status === "updating") {
+      updateAvailable = false
+      nextUpdateCheck = 0
+    }
     if (status !== "timeout") {
       emails = result.emails
       more = !!result.has_more
@@ -90,7 +102,8 @@ Panel {
       }
     }
     tick()
-    if (oldSelection && (!rows[cursor] || oldSelection.id !== rows[cursor].id || oldSelection.start_ms !== rows[cursor].start_ms))
+    if (oldSelection && (!rows[cursor] || oldSelection.id !== rows[cursor].id ||
+        oldSelection.start_ms !== rows[cursor].start_ms || oldSelection.meeting_url !== rows[cursor].meeting_url))
       cursor = -1
   }
   function resetMail(number, filtered) {
@@ -104,7 +117,7 @@ Panel {
     flick.contentY = 0
   }
   function loadPage(number, filtered) {
-    if (fetch.running || calendarView) return
+    if (mailBusy || calendarView) return
     resetMail(number, filtered)
     refresh(true)
   }
@@ -145,18 +158,66 @@ Panel {
   }
   function run(action, id) {
     if (launch.running) return
+    if (action === "update") {
+      updateAvailable = false
+      nextUpdateCheck = 0
+    }
     launch.command = ["python3", helper, action].concat(id ? [id] : [])
     launch.running = true
-    close()
+    if (action !== "done") close()
   }
   function activate(index) {
     if (index < 0 || !rows[index]) run("open")
-    else if (calendarView) run("open-calendar")
+    else if (calendarView) openEvent(rows[index], false)
     else run("open-email", rows[index].id)
+  }
+  function openEvent(event, reminder) {
+    if (!event) return
+    const url = event.meeting_url
+    if (!url) {
+      if (reminder) setView(true)
+      else run("open-calendar")
+      return
+    }
+    if (/^https:\/\//i.test(url) && Qt.openUrlExternally(url)) {
+      actionError = ""
+      close()
+    } else {
+      actionError = "meetingError"
+    }
+  }
+  function markDone(index) {
+    if (!canMarkDone || !emails[index]) return
+    cursor = -1
+    actionError = ""
+    run("done", emails[index].id)
+  }
+  onOpenedChanged: {
+    if (opened && Date.now() >= nextUpdateCheck && !releaseCheck.running) {
+      updateAvailable = false
+      releaseCheck.running = true
+    }
+  }
+  Process {
+    id: releaseCheck
+    command: ["python3", root.helper, "check-update"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        const result = text.trim()
+        root.updateAvailable = result === "true" && root.status !== "updating"
+        root.nextUpdateCheck = Date.now() + (result === "false" ? 6 * 3600000 : 5 * 60000)
+      }
+    }
   }
   Process {
     id: launch
     onExited: function(code) {
+      if (command[2] === "done") {
+        root.mailUpdated = 0
+        root.refresh(true)
+        if (code !== 0) root.actionError = "doneError"
+        return
+      }
       if (code === 0) return
       root.actionError = ({"open": "openError", "open-email": "threadError", "open-calendar": "calendarError", "update": "updateError"})[command[2]]
       root.controller.show()
@@ -241,7 +302,7 @@ Panel {
     open: root.opened
     focusTarget: keys
     contentWidth: popup.fittedContentWidth(Style.space(496))
-    contentHeight: popup.fittedContentHeight(top.height + content.implicitHeight + footer.height, popup.screenH * 0.8)
+    contentHeight: popup.fittedContentHeight(top.height + content.implicitHeight + 2 * flick.gap + footer.height, popup.screenH * 0.8)
 
     PanelKeyCatcher {
       id: keys
@@ -250,7 +311,8 @@ Panel {
       onMoveRequested: function(dx, dy) { root.move(dx, dy) }
       onActivateRequested: root.activate(root.cursor)
       onTabRequested: function(direction) { root.switchPanel(direction) }
-      onTextKey: function(t) {
+      onTextKey: function(t, modifiers) {
+        if (t === "e" && !modifiers) root.markDone(root.cursor)
         if (t === "r") root.refresh(false)
         if (t === "u" && !root.calendarView) root.loadPage(1, !root.unread)
         if (!root.calendarView && t === "]" && root.more) root.loadPage(root.page + 1, root.unread)
@@ -261,7 +323,7 @@ Panel {
         width: parent.width
         Item {
           width: parent.width
-          height: Style.space(41)
+          height: Style.space(48)
           Label {
             id: logo
             anchors.verticalCenter: titleRow.verticalCenter
@@ -285,9 +347,10 @@ Panel {
             spacing: Style.space(6)
             Action {
               id: updateAction
+              visible: root.updateAvailable
               anchors.verticalCenter: parent.verticalCenter
-              iconText: "\uf021"
-              text: top.width > Style.space(360) ? strings.t("update") : ""
+              iconText: "󰇚"
+              text: top.width > Style.space(395) ? strings.t("update") : ""
               foreground: root.muted
               tooltipText: strings.t("updateTip")
               enabled: !launch.running
@@ -303,7 +366,6 @@ Panel {
         Item {
           width: parent.width
           height: Style.space(38)
-          Line { anchors.bottom: parent.bottom }
           Row {
             id: tabs
             spacing: Style.space(10)
@@ -328,7 +390,7 @@ Panel {
           Action {
             anchors.right: parent.right
             visible: !root.calendarView && root.status !== "closed"
-            enabled: !fetch.running
+            enabled: !root.mailBusy
             foreground: root.unread ? root.accent : root.muted
             selected: root.unread
             iconText: "󰈲"
@@ -353,6 +415,9 @@ Panel {
         id: flick
         anchors.left: parent.left
         anchors.right: parent.right
+        readonly property int gap: Style.space(12)
+        anchors.topMargin: gap
+        anchors.bottomMargin: gap
         anchors.top: top.bottom
         anchors.bottom: footer.top
         contentWidth: width
@@ -405,7 +470,11 @@ Panel {
                   width: parent.width
                   color: root.muted
                   font.pixelSize: Style.font.bodySmall
-                  text: root.upcoming ? root.eventTime(root.upcoming) + (root.upcoming.location ? " · " + root.upcoming.location : root.upcoming.online ? " · " + strings.t("online") : "") : ""
+                  text: {
+                    if (!root.upcoming) return ""
+                    const details = root.eventDetails(root.upcoming)
+                    return root.eventTime(root.upcoming) + (details ? " · " + details : "")
+                  }
                 }
               }
               Label {
@@ -423,9 +492,9 @@ Panel {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: root.setView(true)
+                onClicked: root.openEvent(root.upcoming, true)
               }
-              PanelToolTip { visible: meetingMouse.containsMouse; text: strings.t("showCalendar") }
+              PanelToolTip { visible: meetingMouse.containsMouse; text: strings.t(root.upcoming?.meeting_url ? "openMeeting" : "showCalendar") }
             }
           }
           Label {
@@ -448,6 +517,7 @@ Panel {
               required property var modelData
               readonly property bool event: modelData.day !== undefined
               readonly property bool soon: event && root.meetingSoon && modelData.start_ms === root.upcoming.start_ms
+              readonly property bool linked: event && !!modelData.meeting_url
               width: content.width
               Label {
                 width: parent.width
@@ -461,15 +531,14 @@ Panel {
               }
               Rectangle {
                 width: parent.width
-                height: Math.max(Style.space(58), labels.implicitHeight + Style.space(16))
+                height: Math.max(Style.space(68), labels.implicitHeight + Style.space(24))
+                HoverHandler { id: rowHover }
                 color: hover.pressed ? Style.pressedFillFor(root.ink, root.accent)
-                     : hover.containsMouse || root.cursor === entry.index ? Style.hoverFillFor(root.ink, root.accent)
+                     : rowHover.hovered || root.cursor === entry.index ? Style.hoverFillFor(root.ink, root.accent)
                      : "transparent"
                 Rectangle {
-                  anchors.left: parent.left
-                  anchors.leftMargin: Style.space(5)
-                  anchors.verticalCenter: parent.verticalCenter
-                  visible: !entry.event && !!entry.modelData.unread
+                  anchors.centerIn: doneButton
+                  visible: !entry.event && !doneButton.visible && !!entry.modelData.unread
                   width: Style.space(7)
                   height: width
                   radius: width / 2
@@ -499,11 +568,11 @@ Panel {
                 Column {
                   id: labels
                   anchors.left: parent.left
-                  anchors.leftMargin: entry.event ? Style.space(90) : Style.space(23)
+                  anchors.leftMargin: entry.event ? Style.space(90) : Style.space(39)
                   anchors.right: metadata.left
                   anchors.rightMargin: Style.space(10)
                   anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(3)
+                  spacing: Style.space(5)
                   Label {
                     width: parent.width
                     font.weight: entry.event || entry.modelData.unread ? Font.DemiBold : Font.Normal
@@ -514,7 +583,7 @@ Panel {
                     visible: !!text
                     font.pixelSize: Style.font.bodySmall
                     color: root.muted
-                    text: entry.event ? entry.modelData.location || (entry.modelData.online ? strings.t("online") : "") : entry.modelData.subject || strings.t("noSubject")
+                    text: entry.event ? root.eventDetails(entry.modelData) : entry.modelData.subject || strings.t("noSubject")
                   }
                 }
                 Label {
@@ -536,7 +605,37 @@ Panel {
                   cursorShape: Qt.PointingHandCursor
                   onClicked: root.activate(entry.index)
                 }
-                PanelToolTip { visible: hover.containsMouse; text: strings.t(entry.event ? "openCalendar" : "openMail") }
+                MouseArea {
+                  id: doneButton
+                  visible: !entry.event && root.status === "ok" && (rowHover.hovered || root.cursor === entry.index)
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(3)
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: Style.space(24)
+                  height: width
+                  hoverEnabled: true
+                  cursorShape: root.canMarkDone ? Qt.PointingHandCursor : Qt.ArrowCursor
+                  onClicked: root.markDone(entry.index)
+                  opacity: root.canMarkDone ? 1 : 0.4
+                  Rectangle {
+                    anchors.centerIn: parent
+                    width: Style.space(16)
+                    height: width
+                    radius: width / 2
+                    border.color: root.accent
+                    border.width: Style.space(1)
+                    color: doneButton.containsMouse ? root.accent : "transparent"
+                    Label {
+                      anchors.centerIn: parent
+                      text: "✓"
+                      color: doneButton.containsMouse ? Commons.Color.popups.background : root.accent
+                      font.pixelSize: Style.space(9)
+                      font.weight: Font.Bold
+                    }
+                  }
+                  PanelToolTip { visible: doneButton.containsMouse && root.canMarkDone; text: strings.t("doneTip") }
+                }
+                PanelToolTip { visible: hover.containsMouse && !doneButton.containsMouse; text: strings.t(entry.linked ? "openMeeting" : entry.event ? "openCalendar" : "openMail") }
               }
             }
           }
@@ -547,39 +646,34 @@ Panel {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        height: Style.space(40)
-        Line {}
+        height: Style.space(48)
+        readonly property int controlOffset: Style.space(11)
         Label {
           anchors.left: parent.left
-          anchors.right: pager.visible ? pager.left : reload.left
           anchors.verticalCenter: parent.verticalCenter
-          color: root.muted
-          font.pixelSize: Style.font.caption
-          text: fetch.running ? strings.t("loading") : !root.lastUpdate ? "" :
-                root.age ? strings.t("age").arg(Commons.I18n.formatNumber(root.age)) : strings.t("fresh")
-        }
-        Label {
-          anchors.centerIn: parent
-          visible: !root.paging && parent.width > Style.space(435)
+          anchors.verticalCenterOffset: footer.controlOffset
+          visible: !root.paging && root.rows.length > 0 && implicitWidth + Style.space(16) < reload.x
           color: root.muted
           text: strings.t("keys")
           font.pixelSize: Style.font.caption
         }
         Row {
           id: pager
-          anchors.centerIn: parent
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          anchors.verticalCenterOffset: footer.controlOffset
           visible: root.paging
           Action {
             iconText: "‹"
             tooltipText: strings.t("prev")
-            enabled: root.page > 1 && !fetch.running
+            enabled: root.page > 1 && !root.mailBusy
             onClicked: root.loadPage(root.page - 1, root.unread)
           }
           Label { anchors.verticalCenter: parent.verticalCenter; text: Commons.I18n.formatNumber(root.page) }
           Action {
             iconText: "›"
             tooltipText: strings.t("next")
-            enabled: root.more && !fetch.running
+            enabled: root.more && !root.mailBusy
             onClicked: root.loadPage(root.page + 1, root.unread)
           }
         }
@@ -587,10 +681,13 @@ Panel {
           id: reload
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
+          anchors.verticalCenterOffset: footer.controlOffset
           foreground: root.muted
           iconText: "󰑐"
-          text: strings.t(root.currentStatus === "timeout" ? "retry" : "refresh")
-          enabled: !fetch.running
+          text: strings.t(launch.running && launch.command[2] === "done" ? "markingDone" :
+                          fetch.running ? "loading" : root.currentStatus === "timeout" ? "retry" : "refresh")
+          tooltipText: !root.lastUpdate ? "" : root.age ? strings.t("age").arg(Commons.I18n.formatNumber(root.age)) : strings.t("fresh")
+          enabled: !root.mailBusy
           onClicked: root.refresh(false)
         }
       }

@@ -103,6 +103,7 @@ ShellRoot {
       })) return
       stop()
       popupWidget.controller.show()
+      popupWidget.cursor = 0
       empty.emails = []; empty.hasPendingMail = false; empty.events = []
       pending.events = []
       meeting.emails = []; meeting.hasPendingMail = false
@@ -113,11 +114,10 @@ ShellRoot {
     id: settle
     interval: 300
     onTriggered: {
-      if (!popupWidget.previewUpdateAction.visible || !popupWidget.previewUpdateAction.enabled) {
-        console.log("CAPTURE_FAILED=update-visibility")
-        Qt.quit()
-        return
-      }
+      check(popupWidget.nextUpdateCheck > Date.now() && !popupWidget.previewUpdateAction.visible, "current-release")
+      popupWidget.updateAvailable = true
+      check(popupWidget.previewUpdateAction.visible && popupWidget.previewUpdateAction.enabled, "pending-update")
+      popupWidget.updateAvailable = false
       capture(popupWidget.previewPopup.previewCard, "omarchy-plugin.png")
       capture(states, "omarchy-plugin-indicators.png")
     }
@@ -175,6 +175,46 @@ ShellRoot {
     onTriggered: {
       if (popupWidget.status !== "ok") return
       check(popupWidget.unread && popupWidget.emails.length === 2, "unread-filter")
+      stop()
+      popupWidget.previewKeys.moveRequested(0, 1)
+      popupWidget.previewKeys.textKey("e", 0)
+      doneCheck.start()
+    }
+  }
+  Timer {
+    id: doneCheck
+    interval: 100
+    repeat: true
+    onTriggered: {
+      if (popupWidget.mailBusy) return
+      stop()
+      check(popupWidget.emails.length === 1 && popupWidget.emails[0].id === "2", "done")
+      check(popupWidget.opened, "done-keeps-popup-open")
+      popupWidget.markDone(0)
+      failureCheck.start()
+    }
+  }
+  Timer {
+    id: failureCheck
+    interval: 100
+    repeat: true
+    onTriggered: {
+      if (popupWidget.mailBusy) return
+      check(popupWidget.actionError === "doneError" && popupWidget.emails.length === 1, "done-error")
+      stop()
+      check(!popupWidget.previewLink, "no-automatic-meeting")
+      popupWidget.openEvent(popupWidget.events[1], true)
+      check(popupWidget.calendarView && !popupWidget.previewLink, "room-reminder")
+      popupWidget.cursor = 2
+      popupWidget.previewKeys.activateRequested(0)
+      check(popupWidget.previewLink === "https://meet.example.test/300" && popupWidget.actionError === "meetingError", "failed-link")
+      popupWidget.cursor = 0
+      popupWidget.previewKeys.activateRequested(0)
+      check(popupWidget.previewLink === "https://meet.example.test/8" && !popupWidget.actionError, "calendar-link")
+      popupWidget.previewLink = ""
+      popupWidget.setView(false)
+      popupWidget.openEvent(popupWidget.upcoming, true)
+      check(popupWidget.previewLink === "https://meet.example.test/8", "reminder-link")
       Qt.quit()
     }
   }

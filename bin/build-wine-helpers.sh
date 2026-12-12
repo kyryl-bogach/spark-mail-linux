@@ -22,3 +22,4 @@ build() {
 }
 build clipboard-image -lgdiplus -lole32
 build window-rescue
+build thread-done -loleacc -loleaut32 -lole32

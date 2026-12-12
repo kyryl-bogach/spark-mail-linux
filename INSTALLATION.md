@@ -48,10 +48,10 @@ root, run:
 
 The script checks dependencies, extracts the installer, verifies the
 extraction, builds the shims, patches `Foundation.dll`, and registers the
-login handler and the attachment associations. It also builds the optional
-image clipboard converter and the window recovery helper with `winegcc` from
-the bundled runtime or the system. If that build fails, the script warns and
-continues. It stops with a clear error if a required step fails.
+login handler and the attachment associations. If a required step fails, the script stops.
+
+The installer also builds optional Wine helpers for clipboard images, window recovery, and the Omarchy Done action.
+It uses `winegcc` from the bundled runtime or the system. If that build fails, the script warns and continues.
 
 Both paths require an empty or absent `app/` directory.
 The extraction helper checks the manifest and retries missing entries once.
@@ -237,7 +237,7 @@ Run `./update-spark.sh` from the repository root.
 If Spark is current, the command exits without a restart.
 To check without changes, run `./update-spark.sh --check`.
 
-The Omarchy popup always shows a refresh icon beside **Open Spark**.
+If the updater finds a newer release, the Omarchy popup shows a download icon beside **Open**.
 Click it to check for updates and install a newer release through the same updater in a terminal.
 The updater prepares and validates the new application, stops Spark, saves a backup, replaces the application, and restarts Spark.
 It requires the repository installation, a user systemd session, and Hyprland for window checks.

@@ -1,7 +1,7 @@
 {
-  "open": "Abrir Spark ↗",
-  "update": "Actualizar",
-  "updateTip": "Buscar e instalar actualizaciones de Spark",
+  "open": "Abrir ↗",
+  "update": "Actualizar Spark",
+  "updateTip": "Instalar la nueva versión de Spark",
   "refresh": "Recargar",
   "mail": "Entrada",
   "calendar": "Calendario",
@@ -16,7 +16,6 @@
   "unknown": "Remitente desconocido",
   "noSubject": "(Sin asunto)",
   "untitled": "Evento sin título",
-  "online": "Reunión en línea",
   "today": "Hoy",
   "tomorrow": "Mañana",
   "yesterday": "Ayer",
@@ -44,5 +43,10 @@
   "openError": "No se puede abrir Spark",
   "threadError": "No se puede abrir la conversación",
   "calendarError": "No se puede abrir el calendario",
-  "updateError": "No se puede iniciar el actualizador"
+  "updateError": "No se puede iniciar el actualizador",
+  "markingDone": "Marcando…",
+  "doneTip": "Marcar la conversación como hecha en Spark   E",
+  "doneError": "No se pudo confirmar la acción. Revisa la conversación en Spark antes de volver a intentarlo.",
+  "openMeeting": "Abrir enlace de la reunión",
+  "meetingError": "No se pudo abrir el enlace de la reunión."
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Read the Spark inbox without persistent email data."""
+from contextlib import closing
 import fcntl
 import json
 import os
@@ -7,6 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -28,6 +30,12 @@ def update_busy():
     return False
 
 
+def update_available():
+    result = subprocess.check_output([str(ROOT / 'update-spark.sh'), '--check'],
+                                     stderr=subprocess.DEVNULL, timeout=50)
+    return json.loads(result)['available'] is True
+
+
 def open_update():
     # Pass the repository path as an argument, never as shell source.
     # Close the terminal on success. Keep it open on failure so the error stays visible.
@@ -36,7 +44,8 @@ def open_update():
                     'spark-update', str(ROOT / 'update-spark.sh')], check=True)
 
 
-def spark_running():
+def spark_prefix():
+    """Find this installation even when Spark has closed its window to the tray."""
     for path in Path('/proc').glob('[0-9]*/cmdline'):
         try:
             command = path.read_bytes().split(b'\0')
@@ -44,11 +53,14 @@ def spark_running():
                     or any(arg.startswith(b'--type=') for arg in command)):
                 continue
             environment = (path.parent / 'environ').read_bytes().split(b'\0')
-            if os.fsencode('SPARK_ROOT=' + str(ROOT)) in environment:
-                return True
+            if os.fsencode('SPARK_ROOT=' + str(ROOT)) not in environment:
+                continue
+            for item in environment:
+                if item.startswith(b'WINEPREFIX=/'):
+                    return Path(os.fsdecode(item.removeprefix(b'WINEPREFIX=')))
         except OSError:
             continue
-    return False
+    return None
 
 
 def json_rows(output, key):
@@ -81,24 +93,35 @@ def parse_emails(output):
         raise ValueError('Unsupported email output') from None
 
 
+def meeting_link(value):
+    """Accept an entire HTTPS URL with a DNS host, never a link embedded in prose."""
+    if not isinstance(value, str) or len(value) > 8192 or re.search(r'[\s\\\x00-\x1f\x7f]', value):
+        return '', ''
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return '', ''
+    if url.scheme != 'https' or not re.fullmatch(
+            r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::443)?',
+            url.netloc, re.ASCII | re.IGNORECASE):
+        return '', ''
+    host = url.hostname
+    for domain, label in (('meet.google.com', 'Google Meet'), ('zoom.us', 'Zoom'),
+                          ('teams.microsoft.com', 'Microsoft Teams'), ('teams.live.com', 'Microsoft Teams')):
+        if host == domain or host.endswith('.' + domain):
+            return value, label
+    return value, host
+
+
 def event_location(row):
-    """Show the stated location or the conference provider."""
     location = row.get('location')
     location = location.strip() if isinstance(location, str) else ''
-    conference = row.get('conference_url')
-    candidate = location or (conference.strip() if isinstance(conference, str) else '')
-    try:
-        url = urlsplit(candidate)
-        host = url.hostname if url.scheme in {'http', 'https'} else None
-    except ValueError:
-        host = None
-    if host:
-        for domain, label in (('meet.google.com', 'Google Meet'), ('zoom.us', 'Zoom'),
-                              ('teams.microsoft.com', 'Microsoft Teams'), ('teams.live.com', 'Microsoft Teams')):
-            if host == domain or host.endswith('.' + domain):
-                return label
-        return None
-    return location[:256]
+    link, provider = meeting_link(row.get('conference_url'))
+    if not link:
+        link, provider = meeting_link(location)
+    if re.match(r'[a-z][a-z0-9+.-]*://', location, re.IGNORECASE) or location == provider:
+        location = ''
+    return location[:256], link, provider
 
 
 def parse_events(output):
@@ -124,10 +147,10 @@ def parse_events(output):
                 day = start.date()
                 start_ms = int(start.timestamp() * 1000)
                 end_ms = int(end.timestamp() * 1000)
-            location = event_location(row)
+            location, link, provider = event_location(row)
             events.append({'title': row['title'][:256], 'day': day.isoformat(),
-                           'online': location is None, 'start_ms': start_ms, 'end_ms': end_ms,
-                           'location': location or ''})
+                           'start_ms': start_ms, 'end_ms': end_ms, 'location': location,
+                           'meeting_url': link, 'provider': provider})
         return sorted(events, key=lambda event: (event['day'], event['start_ms'] or 0))
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
         raise ValueError('Unsupported calendar output') from None
@@ -194,7 +217,7 @@ def read_calendar(now):
 def overview(now=None, page=1, unread=False, mail_only=False):
     if update_busy():
         state = 'updating'
-    elif not spark_running():
+    elif not spark_prefix():
         state = 'closed'
     else:
         state = None
@@ -213,19 +236,26 @@ def overview(now=None, page=1, unread=False, mail_only=False):
     return result
 
 
+def helper_environment():
+    return dict(os.environ, SPARK_ROOT=str(ROOT), SPARK_DEBUG='-all',
+                SPARK_NOTIFY='0', SPARK_CLOSE_TRAY='0', SPARK_IMAGE_BRIDGE='0')
+
+
 def forward_desktop(*arguments):
     """Forward a desktop action without additional background helpers."""
-    env = dict(os.environ, SPARK_ROOT=str(ROOT), SPARK_DEBUG='-all',
-               SPARK_NOTIFY='0', SPARK_CLOSE_TRAY='0', SPARK_IMAGE_BRIDGE='0')
+    env = helper_environment()
     subprocess.run([str(ROOT / 'run-spark.sh'), *arguments], env=env,
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, check=True, timeout=30)
 
 
-def open_email(message_id):
-    """Open a thread in the running app through its Spark deep link."""
-    if not re.fullmatch(r'[1-9][0-9]{0,18}', message_id):
+def validate_message_id(message_id):
+    if not re.fullmatch(r'[1-9][0-9]{0,18}', message_id) or int(message_id) >= 2**63:
         raise ValueError('Unsupported message ID')
+
+
+def read_thread(message_id):
+    validate_message_id(message_id)
     status, output = run_cli('thread', message_id, '--json')
     if status != 'ok':
         raise subprocess.SubprocessError('Spark did not return the thread')
@@ -234,7 +264,12 @@ def open_email(message_id):
     if not isinstance(link, str) or len(link) > 8192 or not re.fullmatch(
             r'https://sparkmailapp\.com/dpl/bl\?[^\s#\x00-\x1f]+', link):
         raise ValueError('Unsupported Spark link')
-    forward_desktop('--win-open-url', link)
+    return thread
+
+
+def open_email(message_id):
+    thread = read_thread(message_id)
+    forward_desktop('--win-open-url', thread['link'])
     for _ in range(20):
         client = spark_window()
         if client:
@@ -242,6 +277,46 @@ def open_email(message_id):
             return
         time.sleep(0.25)
     raise subprocess.SubprocessError('Spark window did not appear')
+
+
+def message_database(prefix):
+    database, = prefix.glob('drive_c/users/*/AppData/Local/Spark Desktop/core-data/databases/messages.sqlite')
+    return sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=1)
+
+
+def mark_done(message_id):
+    """Use Spark's desktop action. Never retry a click with an uncertain result."""
+    validate_message_id(message_id)
+    exe = ROOT / '.build/thread-done.exe.so'
+    prefix = spark_prefix()
+    if update_busy() or not prefix or not exe.is_file():
+        raise subprocess.SubprocessError('Desktop action unavailable')
+    thread = read_thread(message_id)
+    message, = [m for m in json_rows(thread, 'messages') if m.get('id') == int(message_id)]
+    person, = json_rows(message, 'from')
+    subject = thread['subject']
+    sender = person.get('name') or person['email']
+    for value in (subject, sender):
+        if not isinstance(value, str) or not value.strip() or len(value) > 1023 or re.search(r'[\r\n\x00]', value):
+            raise ValueError('Missing or ambiguous header')
+    with closing(message_database(prefix)) as db:
+        # The accessibility tree exposes no message ID. Reject duplicate inbox subjects.
+        matches = db.execute('SELECT pk FROM messages WHERE inInbox=1 AND subject=? LIMIT 2',
+                             (subject,)).fetchall()
+        if matches != [(int(message_id),)]:
+            raise ValueError('No unique inbox match')
+        # Leave Spark on its workspace. Only an explicit Open should move or focus it.
+        forward_desktop('--win-open-url', thread['link'])
+        env = helper_environment()
+        env['SPARK_EXE'] = str(exe)
+        subprocess.run([str(ROOT / 'run-spark.sh'), '--click'], env=env,
+                       input=f'{subject}\n{sender}\n'.encode(), stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=True, timeout=12)
+        for _ in range(20):
+            if db.execute('SELECT inInbox FROM messages WHERE pk=?', (int(message_id),)).fetchone() == (0,):
+                return
+            time.sleep(0.2)
+        raise subprocess.SubprocessError('Cannot confirm Done')
 
 
 def focus_window(address, from_background=False):
@@ -312,12 +387,16 @@ def open_calendar():
 
 if __name__ == '__main__':
     try:
-        if sys.argv[1:] == ['update']:
+        if sys.argv[1:] == ['check-update']:
+            print(json.dumps(update_available()))
+        elif sys.argv[1:] == ['update']:
             open_update()
         elif sys.argv[1:] == ['open']:
             open_spark()
         elif sys.argv[1:] == ['open-calendar']:
             open_calendar()
+        elif len(sys.argv) == 3 and sys.argv[1] == 'done':
+            mark_done(sys.argv[2])
         elif len(sys.argv) == 3 and sys.argv[1] == 'open-email':
             open_email(sys.argv[2])
         elif sys.argv[1:2] in (['list'], ['mail']):
@@ -326,8 +405,8 @@ if __name__ == '__main__':
                 raise ValueError('Invalid page')
             print(json.dumps(overview(page=int(page), unread=mode == 'unread', mail_only=sys.argv[1] == 'mail')))
         else:
-            sys.exit('usage: helper.py list|open|open-calendar|open-email <id>|update')
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            sys.exit('usage: helper.py list|open|open-calendar|open-email <id>|done <id>|check-update|update')
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError):
         if sys.argv[1:2] in (['list'], ['mail']):
             print(json.dumps({'status': 'invalidMail', 'emails': [], 'events_status': 'invalidCalendar', 'events': []}))
         else:

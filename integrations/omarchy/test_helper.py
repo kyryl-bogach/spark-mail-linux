@@ -3,12 +3,14 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
+import tempfile
 import time
 import unittest
 from unittest import mock
 from helper import (
-    focus_window, inbox, open_calendar, open_email, open_spark,
+    focus_window, inbox, mark_done, open_calendar, open_email, open_spark,
     overview, parse_emails, parse_events,
 )
 
@@ -67,20 +69,35 @@ class CalendarTests(unittest.TestCase):
         self.assertIsNone(row['start_ms'])
         self.assertIsNone(row['end_ms'])
 
-    def test_event_location_reaches_the_popup(self):
-        cases = [({'location': ' Room 3 '}, 'Room 3'),
-                 ({'location': '42 Example Street', 'conference_url': 'https://meet.google.com/abc'}, '42 Example Street'),
-                 ({'conference_url': 'https://meet.google.com/abc'}, 'Google Meet'),
-                 ({'location': 'https://us02web.zoom.us/j/123'}, 'Zoom'),
-                 ({'conference_url': 'https://teams.microsoft.com/l/meetup-join/123'}, 'Microsoft Teams'),
-                 ({'conference_url': 'https://video.example.test/123'}, 'Online meeting'),
-                 ({'conference_url': 'https://meet.google.com.example.test/123'}, 'Online meeting'),
-                 ({'location': None}, ''), ({'location': 123}, ''),
-                 ({'conference_url': 'https://[invalid'}, ''), ({}, '')]
-        for metadata, expected in cases:
-            with self.subTest(metadata=metadata):
-                row = parse_events(calendar_output(event(**metadata)))[0]
-                self.assertEqual('Online meeting' if row['online'] else row['location'], expected)
+    def test_meeting_link_uses_conference_then_location(self):
+        for url, provider in [('https://meet.google.com/abc-defg-hij?authuser=1', 'Google Meet'),
+                              ('https://us02web.zoom.us/j/123?pwd=example', 'Zoom'),
+                              ('https://teams.microsoft.com/l/meetup-join/19%3atest', 'Microsoft Teams'),
+                              ('https://video.example.test/123#room', 'video.example.test'),
+                              ('https://meet.google.com.example.test/123', 'meet.google.com.example.test')]:
+            for field in ('conference_url', 'location'):
+                with self.subTest(field=field, url=url):
+                    row = parse_events(calendar_output(event(**{field: url})))[0]
+                    self.assertEqual(row['meeting_url'], url)
+                    self.assertEqual(row['provider'], provider)
+                    self.assertEqual(row['location'], '')
+
+    def test_hybrid_event_keeps_room_and_prefers_conference_link(self):
+        url = 'https://meet.google.com/abc'
+        for location, label in [(' Room 3 ', 'Room 3'), ('https://zoom.us/j/123', ''), (None, ''), (123, '')]:
+            row = parse_events(calendar_output(event(location=location, conference_url=url)))[0]
+            self.assertEqual((row['location'], row['provider'], row['meeting_url']), (label, 'Google Meet', url))
+
+    def test_ignore_untrusted_links_and_free_text(self):
+        for value in (None, 123, 'file:///tmp/file', 'javascript:alert(1)', 'http://example.test/a',
+                      'https://[invalid', 'https://meet.google.com@other.test/abc',
+                      'https://meet.google.com\\@other.test/', 'https://127.0.0.1/a',
+                      'https://example.test:99999/a', 'https://example.test/a\nb',
+                      'https://example.test/' + 'a' * 8192, 'Join at https://meet.google.com/abc'):
+            row = parse_events(calendar_output(event(location=value, conference_url=value,
+                                                      notes='https://meet.google.com/abc')))[0]
+            self.assertEqual(row['meeting_url'], '')
+            self.assertEqual(row['provider'], '')
 
     def test_all_day_utc_midnight_is_grouped_by_local_date(self):
         rows = [event(title='Thursday meeting', start='2026-10-08T15:00:00+02:00',
@@ -132,7 +149,7 @@ class InboxTests(unittest.TestCase):
             with self.subTest(output=output), self.assertRaises(ValueError):
                 parse_emails(output)
 
-    @mock.patch('helper.spark_running', return_value=True)
+    @mock.patch('helper.spark_prefix', return_value=Path('/test-prefix'))
     def test_no_shared_accounts_are_not_reported_as_an_empty_inbox(self, running):
         with mock.patch('helper.run_cli', side_effect=[('ok', '{"emails":[]}'), ('ok', '{"accounts":[]}')]):
             self.assertEqual(inbox()['status'], 'noAccounts')
@@ -157,7 +174,7 @@ class InboxTests(unittest.TestCase):
 
 class SnapshotTests(unittest.TestCase):
     @mock.patch('helper.subprocess.run')
-    @mock.patch('helper.spark_running', return_value=True)
+    @mock.patch('helper.spark_prefix', return_value=Path('/test-prefix'))
     def test_popup_reads_calendar_once_without_desktop_side_effects(self, running, run):
         with mock.patch('helper.run_cli', side_effect=[('ok', email_output()), ('ok', calendar_output(event()))]) as cli:
             result = overview(datetime(2026, 10, 11, 12))
@@ -169,7 +186,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result['events_status'], 'ok')
         run.assert_not_called()
 
-    @mock.patch('helper.spark_running', return_value=True)
+    @mock.patch('helper.spark_prefix', return_value=Path('/test-prefix'))
     def test_calendar_error_preserves_mail(self, running):
         with mock.patch('helper.run_cli', side_effect=[('ok', email_output()), ('ok', 'bad calendar')]):
             result = overview(datetime(2026, 10, 6, 12))
@@ -177,14 +194,14 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result['events'], [])
         self.assertEqual(result['events_status'], 'invalidCalendar')
 
-    @mock.patch('helper.spark_running', return_value=True)
+    @mock.patch('helper.spark_prefix', return_value=Path('/test-prefix'))
     def test_inbox_error_preserves_the_calendar(self, running):
         with mock.patch('helper.run_cli', side_effect=[('ok', 'bad mail'), ('ok', calendar_output(event()))]):
             result = overview(now=datetime(2026, 10, 6, 12))
         self.assertEqual(result['emails'], [])
         self.assertEqual(len(result['events']), 1)
 
-    @mock.patch('helper.spark_running', return_value=False)
+    @mock.patch('helper.spark_prefix', return_value=None)
     @mock.patch('helper.run_cli')
     def test_closed_spark_skips_cli_reads(self, cli, running):
         result = overview()
@@ -193,7 +210,7 @@ class SnapshotTests(unittest.TestCase):
         cli.assert_not_called()
 
 
-    @mock.patch('helper.spark_running', return_value=True)
+    @mock.patch('helper.spark_prefix', return_value=Path('/test-prefix'))
     @mock.patch('helper.run_cli', return_value=('ok', email_output()))
     def test_paging_skips_calendar(self, cli, running):
         result = overview(page=2, mail_only=True)
@@ -201,7 +218,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertTrue(result['has_more'])
         cli.assert_called_once()
 
-    @mock.patch('helper.spark_running', return_value=True)
+    @mock.patch('helper.spark_prefix', return_value=Path('/test-prefix'))
     @mock.patch('helper.run_cli', return_value=('error', ''))
     def test_access_failure_clears_both_sections_on_page_change(self, cli, running):
         result = overview(mail_only=True)
@@ -367,6 +384,106 @@ class FocusTests(unittest.TestCase):
         focus.assert_called_once_with('0x123abc', True)
 
 
+class PrefixTests(unittest.TestCase):
+    def test_tray_process_supplies_prefix_without_a_window(self):
+        from helper import ROOT, spark_prefix
+        with tempfile.TemporaryDirectory() as tmp:
+            process = Path(tmp)
+            command = process / 'cmdline'
+            env = process / 'environ'
+            command.write_bytes(b'C:\\Spark Desktop.exe\0')
+            env.write_bytes(b'SPARK_ROOT=/other\0WINEPREFIX=/other-prefix\0')
+            with mock.patch('helper.Path.glob', return_value=[command]):
+                self.assertIsNone(spark_prefix())
+                env.write_bytes(os.fsencode(f'SPARK_ROOT={ROOT}\0WINEPREFIX=/custom/prefix\0'))
+                self.assertEqual(spark_prefix(), Path('/custom/prefix'))
+                command.write_bytes(b'Spark Desktop.exe\0--type=renderer\0')
+                self.assertIsNone(spark_prefix())
+
+
+class DoneTests(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(':memory:')
+        self.addCleanup(self.db.close)
+        self.db.execute('CREATE TABLE messages (pk INTEGER PRIMARY KEY, subject TEXT, inInbox INTEGER)')
+        self.key = 9007199254740993
+        self.db.execute('INSERT INTO messages VALUES (?, ?, 1)', (self.key, 'Review'))
+        self.thread = {'link': 'https://sparkmailapp.com/dpl/bl?example=1', 'subject': 'Review',
+                       'messages': [{'id': self.key, 'from': [{'name': 'Renée'}]}]}
+        self.enterContext(mock.patch('helper.message_database', return_value=self.db))
+        self.enterContext(mock.patch('helper.spark_prefix', return_value=Path('/test-prefix')))
+        self.enterContext(mock.patch('helper.Path.is_file', return_value=True))
+        self.enterContext(mock.patch('helper.time.sleep'))
+        self.busy = self.enterContext(mock.patch('helper.update_busy', return_value=False))
+        self.cli = self.enterContext(mock.patch('helper.run_cli', return_value=('ok', json.dumps(self.thread))))
+        self.forward = self.enterContext(mock.patch('helper.forward_desktop'))
+        self.run = self.enterContext(mock.patch('helper.subprocess.run'))
+
+    @mock.patch('helper.focus_window')
+    @mock.patch('helper.spark_window', return_value=None)
+    def test_done_from_tray_never_moves_or_focuses_the_window(self, window, focus):
+        def click(*args, **kwargs):
+            self.forward.assert_called_once_with('--win-open-url', self.thread['link'])
+            self.db.execute('UPDATE messages SET inInbox=0 WHERE pk=?', (self.key,))
+        self.run.side_effect = click
+        mark_done(str(self.key))
+        window.assert_not_called()
+        focus.assert_not_called()
+        self.cli.assert_called_once_with('thread', str(self.key), '--json')
+        self.run.assert_called_once()
+        command, = self.run.call_args.args
+        self.assertTrue(command[0].endswith('/run-spark.sh'))
+        self.assertEqual(command[1:], ['--click'])
+        options = self.run.call_args.kwargs
+        self.assertEqual(options['input'], 'Review\nRenée\n'.encode())
+        self.assertTrue(options['env']['SPARK_EXE'].endswith('/.build/thread-done.exe.so'))
+        for key in ('SPARK_NOTIFY', 'SPARK_IMAGE_BRIDGE', 'SPARK_CLOSE_TRAY'):
+            self.assertEqual(options['env'][key], '0')
+
+    def test_invalid_ids_never_reach_spark(self):
+        for value in ('0', '-1', '1 2', '--help', str(2**63)):
+            with self.assertRaises(ValueError):
+                mark_done(value)
+        self.cli.assert_not_called()
+
+    def test_update_blocks_done(self):
+        self.busy.return_value = True
+        with self.assertRaises(subprocess.SubprocessError):
+            mark_done(str(self.key))
+        self.cli.assert_not_called()
+
+    def test_duplicate_subject_blocks_click(self):
+        self.db.execute("INSERT INTO messages VALUES (2, 'Review', 1)")
+        with self.assertRaises(ValueError):
+            mark_done(str(self.key))
+        self.forward.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_stale_id_blocks_click(self):
+        self.db.execute('UPDATE messages SET inInbox=0')
+        with self.assertRaises(ValueError):
+            mark_done(str(self.key))
+        self.run.assert_not_called()
+
+    def test_missing_target_or_ambiguous_header_blocks_click(self):
+        for fields in ({'messages': []}, {'subject': ''}, {'subject': 'Review\nOther'}):
+            self.cli.return_value = 'ok', json.dumps(self.thread | fields)
+            with self.assertRaises(ValueError):
+                mark_done(str(self.key))
+        self.run.assert_not_called()
+
+    def test_timeout_does_not_retry(self):
+        self.run.side_effect = subprocess.TimeoutExpired('helper', 12)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            mark_done(str(self.key))
+        self.run.assert_called_once()
+
+    def test_successful_click_without_inbox_change_is_not_success(self):
+        with self.assertRaises(subprocess.SubprocessError):
+            mark_done(str(self.key))
+        self.run.assert_called_once()
+
+
 class PluginTests(unittest.TestCase):
     def test_translation_keys_and_placeholders_match(self):
         catalogs = Path(__file__).parent / 'i18n'
@@ -388,6 +505,14 @@ class PluginTests(unittest.TestCase):
 
 
 class UpdateTests(unittest.TestCase):
+    @mock.patch('helper.subprocess.check_output')
+    def test_only_confirmed_release_enables_update(self, check):
+        from helper import ROOT, update_available
+        for value in (True, False, 'false', 1, None):
+            check.return_value = json.dumps({'available': value})
+            self.assertIs(update_available(), value is True)
+            self.assertEqual(check.call_args.args[0], [str(ROOT / 'update-spark.sh'), '--check'])
+
     @mock.patch('helper.update_busy', return_value=True)
     @mock.patch('helper.run_cli')
     def test_update_pauses_mailbox_reads(self, cli, busy):

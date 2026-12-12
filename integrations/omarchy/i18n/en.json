@@ -1,7 +1,7 @@
 {
-  "open": "Open Spark ↗",
-  "update": "Update",
-  "updateTip": "Check for updates and install a newer Spark release",
+  "open": "Open ↗",
+  "update": "Update Spark",
+  "updateTip": "Install the new Spark release",
   "refresh": "Refresh",
   "mail": "Inbox",
   "calendar": "Calendar",
@@ -16,7 +16,6 @@
   "unknown": "Unknown sender",
   "noSubject": "(No subject)",
   "untitled": "Untitled event",
-  "online": "Online meeting",
   "today": "Today",
   "tomorrow": "Tomorrow",
   "yesterday": "Yesterday",
@@ -44,5 +43,10 @@
   "openError": "Cannot open Spark",
   "threadError": "Cannot open the thread",
   "calendarError": "Cannot open the calendar",
-  "updateError": "Cannot start the updater"
+  "updateError": "Cannot start the updater",
+  "markingDone": "Marking done…",
+  "doneTip": "Mark thread as Done in Spark   E",
+  "doneError": "Could not confirm Done. Check the thread in Spark before you retry.",
+  "openMeeting": "Open meeting link",
+  "meetingError": "Could not open the meeting link."
 }
