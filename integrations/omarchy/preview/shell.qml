@@ -174,23 +174,16 @@ ShellRoot {
     repeat: true
     onTriggered: {
       if (popupWidget.status !== "ok") return
-      check(popupWidget.unread && popupWidget.emails.length === 2, "unread-filter")
+      check(popupWidget.unread && popupWidget.emails.length === 3, "unread-filter")
       stop()
       popupWidget.previewKeys.moveRequested(0, 1)
       popupWidget.previewKeys.textKey("e", 0)
-      doneCheck.start()
-    }
-  }
-  Timer {
-    id: doneCheck
-    interval: 100
-    repeat: true
-    onTriggered: {
-      if (popupWidget.mailBusy) return
-      stop()
-      check(popupWidget.emails.length === 1 && popupWidget.emails[0].id === "2", "done")
-      check(popupWidget.opened, "done-keeps-popup-open")
+      check(popupWidget.mailBusy && popupWidget.rows.length === 2 && popupWidget.rows[0].id === "2", "optimistic-done")
       popupWidget.markDone(0)
+      popupWidget.markDone(0)
+      check(popupWidget.doneQueue.join(",") === "1,2,3" && !popupWidget.rows.length, "queued-done")
+      check(popupWidget.currentStatus === "emptyMail" && popupWidget.hasPendingMail, "filtered-badge")
+      check(popupWidget.opened, "done-keeps-popup-open")
       failureCheck.start()
     }
   }
@@ -200,8 +193,9 @@ ShellRoot {
     repeat: true
     onTriggered: {
       if (popupWidget.mailBusy) return
-      check(popupWidget.actionError === "doneError" && popupWidget.emails.length === 1, "done-error")
+      check(popupWidget.actionError === "doneNotReady" && popupWidget.emails.length === 1 && popupWidget.emails[0].id === "2", "done-not-ready")
       stop()
+      check(popupWidget.stale && !popupWidget.doneQueue.length, "rollback-on-refresh-timeout")
       check(!popupWidget.previewLink, "no-automatic-meeting")
       popupWidget.openEvent(popupWidget.events[1], true)
       check(popupWidget.calendarView && !popupWidget.previewLink, "room-reminder")

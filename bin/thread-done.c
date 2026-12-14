@@ -10,6 +10,7 @@
 static WCHAR subject[2048], sender[2048];
 static VARIANT self;
 static int budget;
+enum { NOT_READY = 3, WAIT_MS = 8000 };
 
 struct thread {
     IAccessible *button, *title, *from;
@@ -118,27 +119,37 @@ int main(int argc, char **argv)
     BOOL click = argc == 2 && !strcmp(argv[1], "--click");
     if ((!click && (argc != 2 || strcmp(argv[1], "--check"))) ||
         !read_field(subject) || !read_field(sender)) return 1;
-    HWND window = GetForegroundWindow();
-    char name[64];
-    if (!window || !GetClassNameA(window, name, sizeof(name)) || strcmp(name, "Chrome_WidgetWin_1") ||
-        FAILED(CoInitialize(NULL))) return 1;
+    if (FAILED(CoInitialize(NULL))) return 1;
     V_VT(&self) = VT_I4;
     V_I4(&self) = CHILDID_SELF;
-    int result = 1;
-    for (int attempt = 0; attempt < 4 && window == GetForegroundWindow(); attempt++) {
+    /* Wine can expose the frame before Chromium populates its accessibility tree. */
+    ULONGLONG deadline = GetTickCount64() + WAIT_MS;
+    HWND window = NULL;
+    int result = NOT_READY;
+    for (; GetTickCount64() < deadline; Sleep(200)) {
+        HWND current = GetForegroundWindow();
+        if (window && current != window) break;
+        if (!window) {
+            char name[64];
+            if (!current || !GetClassNameA(current, name, sizeof(name)) || strcmp(name, "Chrome_WidgetWin_1"))
+                continue;
+            window = current;
+        }
         struct thread match = {0};
         IAccessible *root = NULL;
         int matches = 0;
         budget = 2000;
         if (AccessibleObjectFromWindow(window, OBJID_CLIENT, &IID_IAccessible, (void **)&root) != S_OK || !root)
-            break;
+            continue;
         scan(root, 0, 0, 0, NULL, &match, &matches);
         IAccessible_Release(root);
         BOOL valid = budget > 0 && matches == 1 && ready(match.button) && ready(match.title) &&
                      ready(match.from) && named(match.title, subject) && named(match.from, sender) &&
                      done_button(match.button) && window == GetForegroundWindow();
-        if (valid) {
-            if (!click || IAccessible_accDoDefaultAction(match.button, self) == S_OK) result = 0;
+        if (valid && GetTickCount64() < deadline) {
+            /* Once invoked, even a failed call can have changed the inbox. */
+            result = 0;
+            if (click && IAccessible_accDoDefaultAction(match.button, self) != S_OK) result = 1;
             release_thread(&match);
             break;
         }

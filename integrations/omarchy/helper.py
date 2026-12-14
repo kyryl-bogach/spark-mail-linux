@@ -2,6 +2,7 @@
 """Read the Spark inbox without persistent email data."""
 from contextlib import closing
 import fcntl
+import hashlib
 import json
 import os
 from datetime import datetime, timedelta
@@ -174,21 +175,72 @@ def run_cli(*arguments):
     return 'ok', output
 
 
+def inbox_members(db, account, conversation):
+    return dict(db.execute(
+        'SELECT pk, unseen FROM messages WHERE accountPk=? AND conversationPk=? AND inInbox=1',
+        (account, conversation)))
+
+
+def snapshot(ids):
+    return hashlib.sha256(','.join(map(str, sorted(ids))).encode()).hexdigest()
+
+
+def group_rows(db, rows, groups):
+    for row in rows:
+        key = db.execute('SELECT accountPk, conversationPk FROM messages WHERE pk=? AND inInbox=1',
+                         (int(row['id']),)).fetchone() if db else None
+        if not key or not all(type(value) is int and value > 0 for value in key):
+            groups.setdefault(row['id'], row)
+            continue
+        if key in groups:
+            groups[key]['unread'] |= row['unread']
+            continue
+        members = inbox_members(db, *key)
+        if int(row['id']) in members:
+            row.update(count=len(members), snapshot=snapshot(members))
+            row['unread'] = row.get('unread', False) or any(members.values())
+        groups[key] = row
+
+
 def inbox(page=1, unread=False):
-    args = ['emails', '--json', '--page-size', str(PAGE_SIZE), '--page', str(page)]
-    if unread:
-        args += ['--filter', 'is:unread']
-    status, output = run_cli(*args)
-    if status != 'ok':
-        return {'status': status, 'emails': []}
+    # Spark pages messages. Count distinct conversations before slicing the requested page.
+    groups = {}
+    limit = page * PAGE_SIZE
+    batch = 25
+    number = 1
+    page_starts = set()
+    prefix = spark_prefix()
     try:
-        data = json.loads(output)
-        rows = parse_emails(data)
-        more = data.get('page', {}).get('has_more', False)
-        if not isinstance(more, bool) or len(rows) > PAGE_SIZE or (more and not rows):
-            raise ValueError('Unsupported page')
-    except (AttributeError, ValueError):
+        db = message_database(prefix) if prefix else None
+    except (OSError, sqlite3.Error, ValueError):
+        db = None
+    try:
+        while len(groups) <= limit:
+            args = ['emails', '--json', '--page-size', str(batch), '--page', str(number)]
+            if unread:
+                args += ['--filter', 'is:unread']
+            status, output = run_cli(*args)
+            if status != 'ok':
+                return {'status': status, 'emails': []}
+            data = json.loads(output)
+            rows = parse_emails(data)
+            more = data.get('page', {}).get('has_more', False)
+            if not isinstance(more, bool) or len(rows) > batch or (more and not rows):
+                raise ValueError('Unsupported page')
+            if rows and rows[0]['id'] in page_starts:
+                raise ValueError('Repeated page')
+            group_rows(db, rows, groups)
+            if not more:
+                break
+            page_starts.add(rows[0]['id'])
+            number += 1
+    except (AttributeError, ValueError, sqlite3.Error):
         return {'status': 'invalidMail', 'emails': []}
+    finally:
+        if db is not None:
+            db.close()
+    rows = list(groups.values())[limit - PAGE_SIZE:limit]
+    more = len(groups) > limit
     if not rows:
         status, output = run_cli('accounts', '--json')
         if status != 'ok':
@@ -284,7 +336,11 @@ def message_database(prefix):
     return sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=1)
 
 
-def mark_done(message_id):
+class ThreadNotReady(Exception):
+    """The native helper stopped before invoking Done."""
+
+
+def mark_done(message_id, expected=None):
     """Use Spark's desktop action. Never retry a click with an uncertain result."""
     validate_message_id(message_id)
     exe = ROOT / '.build/thread-done.exe.so'
@@ -292,7 +348,11 @@ def mark_done(message_id):
     if update_busy() or not prefix or not exe.is_file():
         raise subprocess.SubprocessError('Desktop action unavailable')
     thread = read_thread(message_id)
-    message, = [m for m in json_rows(thread, 'messages') if m.get('id') == int(message_id)]
+    messages = json_rows(thread, 'messages')
+    thread_ids = {m['id'] for m in messages if type(m.get('id')) is int}
+    if len(thread_ids) != len(messages):
+        raise ValueError('Invalid thread IDs')
+    message, = [m for m in messages if m['id'] == int(message_id)]
     person, = json_rows(message, 'from')
     subject = thread['subject']
     sender = person.get('name') or person['email']
@@ -300,20 +360,34 @@ def mark_done(message_id):
         if not isinstance(value, str) or not value.strip() or len(value) > 1023 or re.search(r'[\r\n\x00]', value):
             raise ValueError('Missing or ambiguous header')
     with closing(message_database(prefix)) as db:
-        # The accessibility tree exposes no message ID. Reject duplicate inbox subjects.
-        matches = db.execute('SELECT pk FROM messages WHERE inInbox=1 AND subject=? LIMIT 2',
-                             (subject,)).fetchall()
-        if matches != [(int(message_id),)]:
-            raise ValueError('No unique inbox match')
+        # A reply can have a different subject from the title in the thread toolbar.
+        selected = db.execute('SELECT subject, accountPk, conversationPk FROM messages WHERE pk=? AND inInbox=1',
+                              (int(message_id),)).fetchone()
+        if not selected or selected[0] != message['subject'] or not all(selected[1:]):
+            raise ValueError('Stale message or missing conversation')
+        account, conversation = selected[1:]
+        members = set(inbox_members(db, account, conversation))
+        if (int(message_id) not in members or not members <= thread_ids or
+                (expected is not None and snapshot(members) != expected)):
+            raise ValueError('Conversation changed')
+        matches = db.execute('SELECT pk FROM messages WHERE inInbox=1 AND subject IN (?, ?)',
+                             (subject, message['subject']))
+        if any(pk not in members for pk, in matches):
+            raise ValueError('Another inbox thread has the same subject')
         # Leave Spark on its workspace. Only an explicit Open should move or focus it.
         forward_desktop('--win-open-url', thread['link'])
         env = helper_environment()
         env['SPARK_EXE'] = str(exe)
-        subprocess.run([str(ROOT / 'run-spark.sh'), '--click'], env=env,
-                       input=f'{subject}\n{sender}\n'.encode(), stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, check=True, timeout=12)
+        result = subprocess.run([str(ROOT / 'run-spark.sh'), '--click'], env=env,
+                                input=f'{subject}\n{sender}\n'.encode(), stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=12)
+        if result.returncode == 3:
+            raise ThreadNotReady()
+        result.check_returncode()
         for _ in range(20):
-            if db.execute('SELECT inInbox FROM messages WHERE pk=?', (int(message_id),)).fetchone() == (0,):
+            if not inbox_members(db, account, conversation) and all(
+                    db.execute('SELECT inInbox FROM messages WHERE pk=?', (pk,)).fetchone() == (0,)
+                    for pk in members):
                 return
             time.sleep(0.2)
         raise subprocess.SubprocessError('Cannot confirm Done')
@@ -395,8 +469,13 @@ if __name__ == '__main__':
             open_spark()
         elif sys.argv[1:] == ['open-calendar']:
             open_calendar()
-        elif len(sys.argv) == 3 and sys.argv[1] == 'done':
-            mark_done(sys.argv[2])
+        elif len(sys.argv) == 4 and sys.argv[1] == 'done':
+            try:
+                with (ROOT / 'tmp/thread-done.lock').open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    mark_done(sys.argv[2], sys.argv[3])
+            except (BlockingIOError, ValueError):
+                sys.exit(4)
         elif len(sys.argv) == 3 and sys.argv[1] == 'open-email':
             open_email(sys.argv[2])
         elif sys.argv[1:2] in (['list'], ['mail']):
@@ -405,7 +484,9 @@ if __name__ == '__main__':
                 raise ValueError('Invalid page')
             print(json.dumps(overview(page=int(page), unread=mode == 'unread', mail_only=sys.argv[1] == 'mail')))
         else:
-            sys.exit('usage: helper.py list|open|open-calendar|open-email <id>|done <id>|check-update|update')
+            sys.exit('usage: helper.py list|open|open-calendar|open-email <id>|done <id> <snapshot>|check-update|update')
+    except ThreadNotReady:
+        sys.exit(3)
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError):
         if sys.argv[1:2] in (['list'], ['mail']):
             print(json.dumps({'status': 'invalidMail', 'emails': [], 'events_status': 'invalidCalendar', 'events': []}))

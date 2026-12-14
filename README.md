@@ -99,7 +99,7 @@ Switch between **Inbox** and **Calendar** with the left and right arrow keys.
 Use **Unread only** to filter mail. Click an email to open its thread.
 
 Click the checkmark or press `E` to mark the thread as done in Spark Desktop.
-The plugin invokes Spark’s **Done** button without requesting focus. This requires only read access to the CLI.
+The popup hides each selected conversation immediately. The plugin invokes Spark’s **Done** button once per conversation in queue order. This requires only read access to the CLI.
 If you installed an earlier version, run `./bin/build-wine-helpers.sh` to build the desktop helper.
 
 Click an event or reminder marked **↗** to open its meeting link in your default browser.

@@ -11,25 +11,32 @@ Click the mail icon to open the popup. Middle-click it to focus Spark.
 The accent color indicates mail in the inbox, including mail that you already read.
 A calendar badge appears in the 15 minutes before a timed event.
 
-**Inbox** shows five messages per page. A dot marks unread mail.
+**Inbox** shows up to five conversations per page. A number beside the sender shows the inbox message count for that conversation.
+A dot marks a conversation with unread mail. The plugin groups CLI results by account and Spark conversation ID.
+If the local database is unavailable, the plugin shows individual messages without a Done button.
 **Unread only** asks Spark to filter the full inbox before it selects a page.
 Click a message to open its thread. The helper validates the top-level link from `spark thread --json`.
 It waits for a mapped window and checks that Hyprland focuses it.
 
 **Done** acts on the open thread. Spark may mark it as read when it opens.
 Click the checkmark or press `E` on a selected message.
-The popup stays open while Spark processes the action.
+You can mark several conversations in succession. The popup hides each row immediately.
+Spark processes the queue in order. The plugin restores failed rows and refreshes the inbox after the last action.
+The queue stays in memory. A shell restart discards pending actions.
 The plugin forwards the thread link without moving or focusing the Spark window.
 
 If Spark runs in the tray, the plugin finds its Wine prefix from the running process.
 On systems with a silent `spark-background` workspace rule, the thread opens there.
 If Spark already occupies your current workspace, you can see the thread open.
 
-The Wine helper checks the sender and subject in the thread header before it invokes the toolbar button.
-If two inbox messages have the same subject, the plugin stops.
+The Wine helper waits up to eight seconds for Spark to expose the thread controls.
+It checks the sender and subject in the thread header before it invokes the toolbar button.
+The plugin checks the selected message ID and subject separately from the thread title.
+If another inbox thread uses either subject, the plugin stops before it clicks.
 If the header, language, or layout differs from the expected one, the helper can fail to find the button.
 
-The plugin reads Spark's local database to confirm that the selected message left the inbox.
+If the conversation gains or loses an inbox message while it waits, the plugin skips the click.
+After the click, the plugin checks that every original inbox message left the inbox and that no inbox messages remain in the conversation.
 It never writes to the database or retries the click. If confirmation fails, check Spark before you retry.
 
 **Calendar** groups up to 200 events by local date through the end of the week, including at least tomorrow.

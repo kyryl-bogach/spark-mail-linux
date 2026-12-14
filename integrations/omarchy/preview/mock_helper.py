@@ -5,11 +5,21 @@ import sys
 from pathlib import Path
 
 done = Path(__file__).with_name('preview-done')
-if sys.argv[1:] == ['done', '1']:
-    done.touch()
+if sys.argv[1:] == ['done', '1', 'sample-1']:
+    done.write_text('first')
+    sys.exit()
+if sys.argv[1:] == ['done', '2', 'sample-2'] and done.read_text() == 'first':
+    done.write_text('second')
+    sys.exit(3)
+if sys.argv[1:] == ['done', '3', 'sample-3'] and done.read_text() == 'second':
+    done.write_text('timeout')
     sys.exit()
 if sys.argv[1] == 'done':
     sys.exit(1)
+if sys.argv[1] == 'mail' and done.exists() and done.read_text() == 'timeout':
+    done.write_text('')
+    print(json.dumps(dict(status='timeout', emails=[])))
+    sys.exit()
 
 if sys.argv[1:] == ['check-update']:
     print('false')
@@ -23,7 +33,7 @@ messages = [
     ('Marina Costa', 'Revised onboarding flow', 1440),
     ('Design team', 'New icons for the desktop toolbar', 2880),
 ]
-emails = [dict(id=str(i + 1), sender=name, subject=subject, unread=i < 2,
+emails = [dict(id=str(i + 1), snapshot=f"sample-{i + 1}", count=2 if i == 0 else 1, sender=name, subject=subject, unread=i < 3,
                date_ms=int((now - timedelta(minutes=age)).timestamp() * 1000))
           for i, (name, subject, age) in enumerate(messages)]
 events = []
@@ -37,7 +47,7 @@ for title, location, delay in [('Design review', 'Google Meet', 8),
                        start_ms=int(start.timestamp() * 1000),
                        end_ms=int((start + timedelta(minutes=30)).timestamp() * 1000)))
 if done.exists():
-    emails = emails[1:]
+    emails = [row for row in emails if row['id'] not in ('1', '3')]
 if sys.argv[-1] == 'unread':
     emails = [row for row in emails if row['unread']]
 print(json.dumps(dict(status='ok', emails=emails, events=events, events_status='ok')))

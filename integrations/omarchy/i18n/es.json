@@ -46,6 +46,8 @@
   "updateError": "No se puede iniciar el actualizador",
   "markingDone": "Marcando…",
   "doneTip": "Marcar la conversación como hecha en Spark   E",
+  "doneNotReady": "Spark no mostró el botón de la conversación correcta. No se hizo clic.",
+  "doneChanged": "La conversación cambió o está ocupada. No se hizo clic.",
   "doneError": "No se pudo confirmar la acción. Revisa la conversación en Spark antes de volver a intentarlo.",
   "openMeeting": "Abrir enlace de la reunión",
   "meetingError": "No se pudo abrir el enlace de la reunión."

@@ -46,6 +46,8 @@
   "updateError": "Cannot start the updater",
   "markingDone": "Marking done…",
   "doneTip": "Mark thread as Done in Spark   E",
+  "doneNotReady": "Spark did not show a matching Done button. No click was sent.",
+  "doneChanged": "Conversation changed or busy. No click was sent.",
   "doneError": "Could not confirm Done. Check the thread in Spark before you retry.",
   "openMeeting": "Open meeting link",
   "meetingError": "Could not open the meeting link."

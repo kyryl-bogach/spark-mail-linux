@@ -19,12 +19,14 @@ Panel {
   readonly property color accent: Commons.Color.accent
   property string helper: decodeURIComponent(Qt.resolvedUrl("helper.py").toString().replace(/^file:\/\//, ""))
   property var emails: []
+  property var doneQueue: []
+  readonly property var visibleMail: emails.filter(row => !doneQueue.includes(row.id))
   property var events: []
   property string status: "loading"
   property string eventsStatus: "loading"
   property string actionError: ""
-  readonly property bool mailBusy: fetch.running || launch.running
-  readonly property bool canMarkDone: !calendarView && status === "ok" && !mailBusy
+  readonly property bool mailBusy: doneQueue.length > 0 || fetch.running || launch.running
+  readonly property bool canMarkDone: !calendarView && status === "ok" && !fetch.running && (!launch.running || doneQueue.length > 0)
   property bool updateAvailable: false
   property double nextUpdateCheck: 0
   property bool hasPendingMail: false
@@ -51,8 +53,8 @@ Panel {
     const title = hasPendingMail ? strings.t("pending") : status === "ok" || status === "emptyMail" ? strings.t("idle") : strings.t(status)
     return meetingSoon ? strings.t("meetingTip").arg(title).arg(minutes) : title
   }
-  readonly property string currentStatus: calendarView ? eventsStatus : status
-  readonly property var rows: calendarView ? events : emails
+  readonly property string currentStatus: calendarView ? eventsStatus : doneQueue.length && !visibleMail.length ? "emptyMail" : status
+  readonly property var rows: calendarView ? events : visibleMail
   readonly property bool stale: currentStatus === "timeout" && rows.length > 0
   readonly property bool paging: !calendarView && (page > 1 || more)
 
@@ -75,7 +77,7 @@ Panel {
     return event.provider + " ↗" + (event.location ? " · " + event.location : "")
   }
   function refresh(mailOnly) {
-    if (fetch.running || launch.running) return
+    if (doneQueue.length || fetch.running || launch.running) return
     actionError = ""
     if (!opened && !mailOnly && (page !== 1 || unread)) resetMail(1, false)
     fetch.command = ["python3", helper, mailOnly ? "mail" : "list", String(page), unread ? "unread" : "all"]
@@ -157,14 +159,14 @@ Panel {
       flick.contentY = row.y + row.height - flick.height
   }
   function run(action, id) {
-    if (launch.running) return
+    if (launch.running || doneQueue.length) return
     if (action === "update") {
       updateAvailable = false
       nextUpdateCheck = 0
     }
     launch.command = ["python3", helper, action].concat(id ? [id] : [])
     launch.running = true
-    if (action !== "done") close()
+    close()
   }
   function activate(index) {
     if (index < 0 || !rows[index]) run("open")
@@ -187,10 +189,37 @@ Panel {
     }
   }
   function markDone(index) {
-    if (!canMarkDone || !emails[index]) return
+    if (!canMarkDone || !visibleMail[index]?.snapshot) return
+    const id = visibleMail[index].id
     cursor = -1
-    actionError = ""
-    run("done", emails[index].id)
+    if (!doneQueue.length) actionError = ""
+    doneQueue = doneQueue.concat(id)
+    if (!visibleMail.length && !unread && page === 1 && !more) hasPendingMail = false
+    if (doneQueue.length === 1) startDone()
+  }
+  function startDone() {
+    const row = emails.find(item => item.id === doneQueue[0])
+    launch.command = ["python3", helper, "done", row.id, row.snapshot]
+    launch.running = true
+  }
+  function finishDone(code) {
+    const id = doneQueue[0]
+    if (code === 0) {
+      emails = emails.filter(row => row.id !== id)
+    } else {
+      if (!calendarView) cursor = -1
+      hasPendingMail = true
+      actionError = code === 3 ? "doneNotReady" : code === 4 ? "doneChanged" : "doneError"
+    }
+    doneQueue = doneQueue.slice(1)
+    if (doneQueue.length) {
+      Qt.callLater(startDone)
+      return
+    }
+    if (!emails.length) status = "emptyMail"
+    const error = actionError
+    refresh(true)
+    actionError = error
   }
   onOpenedChanged: {
     if (opened && Date.now() >= nextUpdateCheck && !releaseCheck.running) {
@@ -213,9 +242,7 @@ Panel {
     id: launch
     onExited: function(code) {
       if (command[2] === "done") {
-        root.mailUpdated = 0
-        root.refresh(true)
-        if (code !== 0) root.actionError = "doneError"
+        root.finishDone(code)
         return
       }
       if (code === 0) return
@@ -353,12 +380,13 @@ Panel {
               text: top.width > Style.space(395) ? strings.t("update") : ""
               foreground: root.muted
               tooltipText: strings.t("updateTip")
-              enabled: !launch.running
+              enabled: !launch.running && !root.doneQueue.length
               onClicked: root.run("update")
             }
             Action {
               text: strings.t("open")
               bordered: true
+              enabled: !launch.running && !root.doneQueue.length
               onClicked: root.run("open")
             }
           }
@@ -576,7 +604,9 @@ Panel {
                   Label {
                     width: parent.width
                     font.weight: entry.event || entry.modelData.unread ? Font.DemiBold : Font.Normal
-                    text: entry.event ? entry.modelData.title || strings.t("untitled") : entry.modelData.sender || strings.t("unknown")
+                    text: entry.event ? entry.modelData.title || strings.t("untitled") :
+                          (entry.modelData.sender || strings.t("unknown")) +
+                          (entry.modelData.count > 1 ? "  (" + Commons.I18n.formatNumber(entry.modelData.count) + ")" : "")
                   }
                   Label {
                     width: parent.width
@@ -607,7 +637,7 @@ Panel {
                 }
                 MouseArea {
                   id: doneButton
-                  visible: !entry.event && root.status === "ok" && (rowHover.hovered || root.cursor === entry.index)
+                  visible: !entry.event && !!entry.modelData.snapshot && root.status === "ok" && (rowHover.hovered || root.cursor === entry.index)
                   anchors.left: parent.left
                   anchors.leftMargin: Style.space(3)
                   anchors.verticalCenter: parent.verticalCenter
@@ -684,7 +714,7 @@ Panel {
           anchors.verticalCenterOffset: footer.controlOffset
           foreground: root.muted
           iconText: "󰑐"
-          text: strings.t(launch.running && launch.command[2] === "done" ? "markingDone" :
+          text: root.doneQueue.length ? strings.t("markingDone") + " (" + Commons.I18n.formatNumber(root.doneQueue.length) + ")" : strings.t(
                           fetch.running ? "loading" : root.currentStatus === "timeout" ? "retry" : "refresh")
           tooltipText: !root.lastUpdate ? "" : root.age ? strings.t("age").arg(Commons.I18n.formatNumber(root.age)) : strings.t("fresh")
           enabled: !root.mailBusy

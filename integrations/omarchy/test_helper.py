@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 from helper import (
-    focus_window, inbox, mark_done, open_calendar, open_email, open_spark,
+    ThreadNotReady, focus_window, group_rows, inbox, mark_done, open_calendar, open_email, open_spark,
     overview, parse_emails, parse_events,
 )
 
@@ -29,7 +29,7 @@ def email_output(**overrides):
     row = dict(id=42, account='a@example.test', date='2026-10-06T15:00:00+02:00',
                subject='Two  spaces', **{'from': [{'name': 'Renée Test', 'email': 'a@example.test'}]})
     row.update(overrides)
-    return json.dumps({'emails': [row], 'page': {'total_count': 1000, 'has_more': True}})
+    return json.dumps({'emails': [row], 'page': {'has_more': False}})
 
 
 class CalendarTests(unittest.TestCase):
@@ -161,10 +161,10 @@ class InboxTests(unittest.TestCase):
                 self.assertEqual(inbox()['status'], expected)
 
     @mock.patch('helper.run_cli', return_value=('ok', email_output(flags=['unread'])))
-    def test_filter_and_page_are_sent_to_the_cli(self, cli):
-        result = inbox(2, True)
-        cli.assert_called_once_with('emails', '--json', '--page-size', '5', '--page', '2', '--filter', 'is:unread')
-        self.assertTrue(result['has_more'])
+    def test_filter_is_sent_to_the_cli(self, cli):
+        result = inbox(1, True)
+        cli.assert_called_once_with('emails', '--json', '--page-size', '25', '--page', '1', '--filter', 'is:unread')
+        self.assertFalse(result['has_more'])
         self.assertTrue(result['emails'][0]['unread'])
 
     @mock.patch('helper.run_cli', return_value=('ok', email_output(subject='a' * 900)))
@@ -180,7 +180,7 @@ class SnapshotTests(unittest.TestCase):
             result = overview(datetime(2026, 10, 11, 12))
         self.assertEqual(cli.call_count, 2)
         self.assertEqual(cli.call_args_list[1].args, ('events', '--start', '2026-10-11T12:00', '--end', '2026-10-13', '--json'))
-        self.assertEqual(cli.call_args_list[0].args, ('emails', '--json', '--page-size', '5', '--page', '1'))
+        self.assertEqual(cli.call_args_list[0].args, ('emails', '--json', '--page-size', '25', '--page', '1'))
         self.assertEqual(len(result['emails']), 1)
         self.assertEqual(len(result['events']), 1)
         self.assertEqual(result['events_status'], 'ok')
@@ -213,9 +213,9 @@ class SnapshotTests(unittest.TestCase):
     @mock.patch('helper.spark_prefix', return_value=Path('/test-prefix'))
     @mock.patch('helper.run_cli', return_value=('ok', email_output()))
     def test_paging_skips_calendar(self, cli, running):
-        result = overview(page=2, mail_only=True)
+        result = overview(page=1, mail_only=True)
         self.assertNotIn('events', result)
-        self.assertTrue(result['has_more'])
+        self.assertFalse(result['has_more'])
         cli.assert_called_once()
 
     @mock.patch('helper.spark_prefix', return_value=Path('/test-prefix'))
@@ -405,11 +405,11 @@ class DoneTests(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(':memory:')
         self.addCleanup(self.db.close)
-        self.db.execute('CREATE TABLE messages (pk INTEGER PRIMARY KEY, subject TEXT, inInbox INTEGER)')
+        self.db.execute('CREATE TABLE messages (pk INTEGER PRIMARY KEY, subject TEXT, inInbox INTEGER, accountPk INTEGER DEFAULT 1, conversationPk INTEGER DEFAULT 10, unseen INTEGER DEFAULT 0)')
         self.key = 9007199254740993
-        self.db.execute('INSERT INTO messages VALUES (?, ?, 1)', (self.key, 'Review'))
+        self.db.execute('INSERT INTO messages (pk, subject, inInbox) VALUES (?, ?, 1)', (self.key, 'Review'))
         self.thread = {'link': 'https://sparkmailapp.com/dpl/bl?example=1', 'subject': 'Review',
-                       'messages': [{'id': self.key, 'from': [{'name': 'Renée'}]}]}
+                       'messages': [{'id': self.key, 'subject': 'Review', 'from': [{'name': 'Renée'}]}]}
         self.enterContext(mock.patch('helper.message_database', return_value=self.db))
         self.enterContext(mock.patch('helper.spark_prefix', return_value=Path('/test-prefix')))
         self.enterContext(mock.patch('helper.Path.is_file', return_value=True))
@@ -425,6 +425,7 @@ class DoneTests(unittest.TestCase):
         def click(*args, **kwargs):
             self.forward.assert_called_once_with('--win-open-url', self.thread['link'])
             self.db.execute('UPDATE messages SET inInbox=0 WHERE pk=?', (self.key,))
+            return subprocess.CompletedProcess(args, 0)
         self.run.side_effect = click
         mark_done(str(self.key))
         window.assert_not_called()
@@ -452,8 +453,95 @@ class DoneTests(unittest.TestCase):
             mark_done(str(self.key))
         self.cli.assert_not_called()
 
+    def add_reply(self):
+        self.db.execute("INSERT INTO messages (pk, subject, inInbox) VALUES (2, 'Re: Review', 1)")
+        self.thread['messages'].append({'id': 2, 'subject': 'Re: Review', 'from': [{'name': 'Alex'}]})
+        self.cli.return_value = 'ok', json.dumps(self.thread)
+
+    def test_group_by_account_and_conversation(self):
+        self.add_reply()
+        self.db.execute("INSERT INTO messages VALUES (3, 'Review', 1, 2, 10, 0)")
+        groups = {}
+        group_rows(self.db, [{'id': '2', 'unread': False}, {'id': '3', 'unread': False}], groups)
+        group_rows(self.db, [{'id': str(self.key), 'unread': True}], groups)
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[1, 10]['id'], '2')
+        self.assertEqual(groups[1, 10]['count'], 2)
+        self.assertTrue(groups[1, 10]['unread'])
+        self.assertFalse(groups[2, 10]['unread'])
+
+    def test_older_unread_reply_outside_batch_marks_conversation_unread(self):
+        self.add_reply()
+        self.db.execute('UPDATE messages SET unseen=1 WHERE pk=?', (self.key,))
+        groups = {}
+        group_rows(self.db, [{'id': '2', 'unread': False}], groups)
+        self.assertTrue(groups[1, 10]['unread'])
+
+    def test_pagination_groups_replies_across_cli_pages(self):
+        self.add_reply()
+        self.db.executemany("INSERT INTO messages (pk, conversationPk, inInbox) VALUES (?, ?, 1)",
+                            [(i, i + 20) for i in range(3, 9)])
+
+        def batch(ids, more):
+            rows = [json.loads(email_output(id=i))['emails'][0] for i in ids]
+            return 'ok', json.dumps({'emails': rows, 'page': {'has_more': more}})
+
+        self.cli.side_effect = [batch([2, 3, 4, 5, 6], True), batch([self.key, 7, 8], False)]
+        result = inbox(2)
+        self.assertEqual([row['id'] for row in result['emails']], ['7', '8'])
+        self.assertFalse(result['has_more'])
+        self.assertEqual(self.cli.call_args.args[-1], '2')
+
+    def test_new_reply_after_queue_blocks_click(self):
+        groups = {}
+        group_rows(self.db, [{'id': str(self.key)}], groups)
+        self.add_reply()
+        with self.assertRaises(ValueError):
+            mark_done(str(self.key), groups[1, 10]['snapshot'])
+        self.forward.assert_not_called()
+
+    def test_partial_archive_is_not_success(self):
+        self.add_reply()
+        def click(*args, **kwargs):
+            self.db.execute('UPDATE messages SET inInbox=0 WHERE pk=2')
+            return subprocess.CompletedProcess(args, 0)
+        self.run.side_effect = click
+        with self.assertRaises(subprocess.SubprocessError):
+            mark_done('2')
+        self.run.assert_called_once()
+
+    def test_incomplete_cli_thread_blocks_click(self):
+        self.db.execute("INSERT INTO messages (pk, subject, inInbox) VALUES (2, 'Re: Review', 1)")
+        with self.assertRaises(ValueError):
+            mark_done(str(self.key))
+        self.forward.assert_not_called()
+
+    def test_reply_uses_thread_title_and_selected_sender(self):
+        self.add_reply()
+        def click(*args, **kwargs):
+            self.db.execute('UPDATE messages SET inInbox=0')
+            return subprocess.CompletedProcess(args, 0)
+        self.run.side_effect = click
+        mark_done('2')
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.kwargs['input'], b'Review\nAlex\n')
+
+    def test_unrelated_thread_title_blocks_reply(self):
+        self.add_reply()
+        self.db.execute("INSERT INTO messages (pk, subject, inInbox) VALUES (3, 'Review', 1)")
+        with self.assertRaises(ValueError):
+            mark_done('2')
+        self.forward.assert_not_called()
+
+    def test_unrelated_reply_subject_blocks_click(self):
+        self.add_reply()
+        self.db.execute("INSERT INTO messages (pk, subject, inInbox) VALUES (3, 'Re: Review', 1)")
+        with self.assertRaises(ValueError):
+            mark_done('2')
+        self.forward.assert_not_called()
+
     def test_duplicate_subject_blocks_click(self):
-        self.db.execute("INSERT INTO messages VALUES (2, 'Review', 1)")
+        self.db.execute("INSERT INTO messages (pk, subject, inInbox) VALUES (2, 'Review', 1)")
         with self.assertRaises(ValueError):
             mark_done(str(self.key))
         self.forward.assert_not_called()
@@ -471,6 +559,18 @@ class DoneTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mark_done(str(self.key))
         self.run.assert_not_called()
+
+    def test_missing_button_is_distinct_from_an_uncertain_click(self):
+        self.run.return_value = subprocess.CompletedProcess([], 3)
+        with self.assertRaises(ThreadNotReady):
+            mark_done(str(self.key))
+        self.run.assert_called_once()
+
+    def test_action_failure_does_not_retry(self):
+        self.run.return_value = subprocess.CompletedProcess([], 1)
+        with self.assertRaises(subprocess.CalledProcessError):
+            mark_done(str(self.key))
+        self.run.assert_called_once()
 
     def test_timeout_does_not_retry(self):
         self.run.side_effect = subprocess.TimeoutExpired('helper', 12)
