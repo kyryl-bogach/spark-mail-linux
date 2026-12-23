@@ -22,4 +22,5 @@ build() {
 }
 build clipboard-image -lgdiplus -lole32
 build window-rescue
+build monitor-dpi -ladvapi32
 build thread-done -loleacc -loleaut32 -lole32

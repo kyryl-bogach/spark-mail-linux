@@ -36,11 +36,14 @@ Separate checks confirm host links, clipboard text, image paste, and DOCX, XLSX,
 
 ## Display scale
 
-On Hyprland, Spark uses the focused monitor’s scale at startup if Hyprland leaves XWayland windows at 1×.
+On Hyprland, Spark follows the scale of its monitor if Hyprland leaves XWayland windows at 1×.
 For example, a 4K monitor at 160% gives Spark a scale of 1.6.
-If you change the scale or move to another monitor, quit Spark completely and reopen it.
+The scale changes about one second after you move Spark or change the monitor scale.
 
-To override the scale, set `SPARK_SCALE=1.25` in `spark.local.env`.
+This needs `xrandr` and the Wine helpers from `./bin/build-wine-helpers.sh`.
+Without them, Spark keeps the scale of the monitor that has focus at startup.
+
+To use one fixed scale on every monitor, set `SPARK_SCALE=1.25` in `spark.local.env`.
 Use `SPARK_SCALE=off` to leave the choice to Wine and Spark.
 An explicit `--force-device-scale-factor` argument takes precedence.
 

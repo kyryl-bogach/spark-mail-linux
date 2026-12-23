@@ -16,7 +16,8 @@
 #   SPARK_OVERRIDES  WINEDLLOVERRIDES value
 #   SPARK_EXE        Windows executable to run, as a Unix path or a C:\ path
 #   SPARK_CONTAINER  1 for Bubblewrap (default), 0 for direct Wine
-#   SPARK_SCALE      desktop scale: auto (Hyprland), off, or a factor such as 1.6
+#   SPARK_SCALE      desktop scale: auto (follows each Hyprland monitor), off, or
+#                    a fixed factor such as 1.6
 #   SPARK_NOTIFY_PRIVATE  1 hides sender and subject in native notifications
 #   SPARK_IMAGE_BRIDGE  0 disables the image clipboard watcher
 #   SPARK_DOWNLOADS  host directory mounted at $HOME/Downloads inside the
@@ -136,12 +137,17 @@ fi
 if [ "$exe" = "$app/Spark Desktop.exe" ]; then unset ELECTRON_RUN_AS_NODE; fi
 
 # Apply the monitor scale only to Spark Desktop. Keep explicit Electron flags.
+# A forced factor stops Chromium from following the monitor, so the watcher replaces it.
 scale=${SPARK_SCALE:-auto}
+follow_monitors=0
 if [ "$exe" = "$app/Spark Desktop.exe" ] && [ -f "$root/bin/display-scale.py" ]; then
   for arg in "$@"; do
     case $arg in --force-device-scale-factor|--force-device-scale-factor=*) scale=off ;; esac
   done
-  if [ "$scale" != off ] && { [ "$scale" != auto ] || [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; }; then
+  if [ "$scale" = auto ] && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] &&
+     [ -f "$root/.build/monitor-dpi.exe.so" ] && command -v xrandr >/dev/null 2>&1; then
+    follow_monitors=1
+  elif [ "$scale" != off ] && { [ "$scale" != auto ] || [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; }; then
     factor=$(python3 "$root/bin/display-scale.py" "$scale")
     if [ -n "$factor" ]; then set -- "--force-device-scale-factor=$factor" "$@"; fi
   fi
@@ -170,6 +176,7 @@ fi
 watcher=
 tray_closer=
 image_watcher=
+scale_watcher=
 cleanup() {
   if [ -n "$watcher" ]; then
     kill "$watcher" 2>/dev/null || true
@@ -182,6 +189,10 @@ cleanup() {
   if [ -n "$image_watcher" ]; then
     kill "$image_watcher" 2>/dev/null || true
     wait "$image_watcher" 2>/dev/null || true
+  fi
+  if [ -n "$scale_watcher" ]; then
+    kill "$scale_watcher" 2>/dev/null || true
+    wait "$scale_watcher" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
@@ -205,6 +216,12 @@ if [ "${SPARK_IMAGE_BRIDGE:-1}" != 0 ] && [ "${SPARK_CLI:-0}" != 1 ] &&
    command -v hyprctl >/dev/null 2>&1 && command -v wl-paste >/dev/null 2>&1; then
   python3 "$root/bin/clipboard-image-watch.py" &
   image_watcher=$!
+fi
+
+# A second launch only forwards to the running Spark, which already has this watcher.
+if [ "$follow_monitors" = 1 ] && ! spark_running; then
+  python3 "$root/bin/display-scale.py" watch &
+  scale_watcher=$!
 fi
 
 wine_command=("$wine" "$exe")

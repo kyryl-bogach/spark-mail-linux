@@ -60,7 +60,7 @@ If you must install manually, run these commands from the repository root.
 If extraction fails, stop before you build the shims.
 
 ```bash
-sudo pacman -S wine bubblewrap python python-gobject libarchive clang binutils libnotify desktop-file-utils xdg-utils xorg-xprop xdg-desktop-portal wl-clipboard
+sudo pacman -S wine bubblewrap python python-gobject libarchive clang binutils libnotify desktop-file-utils xdg-utils xorg-xprop xorg-xrandr xdg-desktop-portal wl-clipboard
 
 python3 bin/spark-update.py extract /path/to/Spark.exe app
 OUT_DIR=app ./shims/build.sh

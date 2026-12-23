@@ -3,6 +3,7 @@ import fcntl
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -65,6 +66,24 @@ class LauncherTests(unittest.TestCase):
                 result = self.run_with_scale(directory, *args, SPARK_SCALE='1.25')
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines()[1:], expected)
+
+    def test_monitor_watcher_replaces_the_forced_scale(self):
+        for overrides, forced in [({}, []), ({'SPARK_SCALE': '1.25'}, ['--force-device-scale-factor=1.25'])]:
+            with self.subTest(overrides=overrides), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / '.build').mkdir()
+                (root / '.build/monitor-dpi.exe.so').touch()
+                calls = root / 'calls'
+                for name, script in (('xrandr', 'exit 1'),
+                                     ('python3', 'case "$*" in *" watch") echo watch > "$CALLS"; exit ;; esac\n'
+                                                 f'exec {sys.executable} "$@"')):
+                    (root / name).write_text(f'#!/bin/sh\n{script}\n')
+                    (root / name).chmod(0o755)
+                result = self.run_with_scale(directory, 'original', CALLS=str(calls), SPARK_NOTIFY='0',
+                                             SPARK_IMAGE_BRIDGE='0', SPARK_CLOSE_TRAY='0', **overrides)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines()[1:], [*forced, 'original'])
+                self.assertEqual(calls.exists(), not forced)
 
     def test_invalid_scale_fails_before_wine(self):
         with tempfile.TemporaryDirectory() as directory:

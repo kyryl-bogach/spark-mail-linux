@@ -155,7 +155,7 @@ def is_helper(root, command):
     # The launcher runs python3 with the script as its first argument.
     return (len(command) > 1 and os.path.basename(command[0]) == b'python3' and
             command[1] in {os.fsencode(Path(root) / 'bin' / name) for name in
-                           ('mail-notify.py', 'clipboard-image-watch.py', 'close-tray.py')})
+                           ('mail-notify.py', 'clipboard-image-watch.py', 'close-tray.py', 'display-scale.py')})
 
 
 def is_main(command):

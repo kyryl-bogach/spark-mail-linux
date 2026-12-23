@@ -371,6 +371,26 @@ A `SetWindowPos` call into the primary monitor's work area made Wine map the win
 `run-spark.sh` runs it before a desktop launch forwards to a running Spark instance.
 The desktop launcher, the URL handler, and the Omarchy plugin all use that path.
 
+## Scale on monitors with different scales
+
+`--force-device-scale-factor` fixes one scale for the life of the process.
+Spark at 125% therefore looked too large after a move to a monitor at 100%.
+
+Wine 11.16 reports the system DPI for every monitor, with the X11 and the Wayland driver.
+Wine still stores a `Dpi` value for each display source under the current hardware profile in the registry.
+A running process reads the values again if `HARDWARE\DEVICEMAP\VIDEO` is newer and the monitor serial of the Wine server changes.
+A new process that loads the values changes that serial.
+
+Wine never sends `WM_DPICHANGED`, and Chromium changes its scale only after that message.
+Chromium also reads the suggested rectangle from the message, so the pointer must be valid in Spark's address space.
+
+`bin/monitor-dpi.c` writes the values, starts the new process, and sends both messages.
+`bin/display-scale.py watch` runs it after a Spark window or a monitor changes.
+It repeats each call, because Wine restores its own DPI when it handles a monitor change.
+
+On December 23, 2026, Spark moved between monitors at 100% and 125% in both directions without a restart.
+The sidebar measured 72 and 90 pixels. An isolated Spark also followed a live change to 160%.
+
 ## Journal sockets as standard output
 
 On GNOME with X11, Wine 11.16, and Spark 3.32.0, every launch from the Shell's application grid showed a JavaScript error.

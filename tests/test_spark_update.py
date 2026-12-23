@@ -184,6 +184,7 @@ DLL Name: sprkiphl.dll
             commands = [
                 [b'python3', script], [b'/usr/bin/python3', b'/spark/bin/close-tray.py', b'/spark/prefix'],
                 [b'python3', b'/spark/bin/clipboard-image-watch.py'],
+                [b'python3', b'/spark/bin/display-scale.py', b'watch'],
                 [b'editor', script], [b'python3', b'other.py', script],
                 [b'python3', b'/other/bin/mail-notify.py'],
             ]
@@ -192,7 +193,7 @@ DLL Name: sprkiphl.dll
                 directory.mkdir()
                 (directory / 'environ').write_bytes(b'')
                 (directory / 'cmdline').write_bytes(b'\0'.join(command))
-            self.assertCountEqual(update.owned_processes('/spark', '/spark/prefix', proc), [1, 2, 3])
+            self.assertCountEqual(update.owned_processes('/spark', '/spark/prefix', proc), [1, 2, 3, 4])
 
     @mock.patch.object(update.os, 'kill')
     @mock.patch.object(update, 'owned_processes', return_value=[1, 2])

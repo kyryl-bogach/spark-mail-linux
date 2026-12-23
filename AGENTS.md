@@ -35,6 +35,8 @@ Docker does not replace the host display, Wine prefix, or desktop integration in
 | `bin/clipboard-image.c` | Wine helper that converts the clipboard image. `bin/build-wine-helpers.sh` builds it. |
 | `bin/thread-done.c` | Wine helper that invokes the Done button in a verified Spark thread. |
 | `bin/window-rescue.c` | Wine helper that moves off-screen Spark windows back into view. `bin/build-wine-helpers.sh` builds it. |
+| `bin/display-scale.py` | Selects the scale at startup and applies each monitor's scale while Spark runs. |
+| `bin/monitor-dpi.c` | Wine helper that sets the DPI of each monitor and tells Spark about it. |
 | `share/` | Contains desktop integration templates. |
 | `tests/` | Covers desktop registration, OAuth validation, notification polling, the image watcher, the launcher, and the portal helpers. |
 | `docs/investigation.md` | Records the Wine failures and the evidence for each workaround. |
